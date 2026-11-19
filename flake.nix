@@ -36,14 +36,17 @@
 
     checks = self.packages;
 
-    # Devshell behavior is preserved.
     devShells =
       lib.mapAttrs (system: pkgs: {
         default = let
           commonRustFlagsEnv = "-C link-arg=-fuse-ld=lld -C target-cpu=native";
-          platformRustFlagsEnv = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-Clink-arg=-Wl,--no-rosegment";
+          # Cargo debug binaries also run directly from target/ outside this shell.
+          platformRustFlagsEnv = lib.optionalString pkgs.stdenv.hostPlatform.isLinux
+            "-Clink-arg=-Wl,--no-rosegment -Clink-arg=-Wl,-rpath,${lib.makeLibraryPath [ pkgs.aws-lc ]}";
         in
           pkgs.mkShell {
+            MITOS_DEFAULT_RUNTIME = "${./runtime}";
+
             inputsFrom = [
               (self.checks.${system}.mitos.override {
                 includeGrammarIf = _: false;

@@ -111,6 +111,8 @@ where
                 self.editor.set_error(|| err.to_string());
             }
         }
+        #[cfg(all(unix, feature = "agents"))]
+        self.reconcile_agents();
     }
 
     /// Choose a configured theme compatible with this frontend.

@@ -1,0 +1,26 @@
+[package]
+name = "agent"
+description = "Read-only editor context for local agent clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+codex = ["dep:tokio-tungstenite", "dep:futures-util"]
+
+[target.'cfg(unix)'.dependencies]
+anyhow.workspace = true
+core.workspace = true
+futures-util = { workspace = true, features = ["sink"], optional = true }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "io-util", "io-std", "time", "macros", "sync", "process"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
+toml.workspace = true
+stdx.workspace = true
+view.workspace = true
+workspace.workspace = true
+uuid.workspace = true

@@ -81,6 +81,8 @@ pub(crate) struct InteractiveShellRequest {
 }
 
 pub struct Jobs {
+    #[cfg(all(unix, feature = "agents"))]
+    pub(crate) agent: crate::application::agent::AgentState,
     pub(crate) image_cache: crate::ui::image::ImageCache,
     sender: JobSender,
     editor_callbacks: EditorCallbackSender,
@@ -154,6 +156,8 @@ impl Jobs {
         );
         let (interactive_sender, interactive_requests) = channel(1);
         Self {
+            #[cfg(all(unix, feature = "agents"))]
+            agent: Default::default(),
             image_cache: Default::default(),
             sender,
             editor_callbacks,

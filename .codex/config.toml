@@ -1,0 +1,3 @@
+[mcp_servers.mitos]
+command = "target/debug/ms"
+args = ["mcp"]

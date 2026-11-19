@@ -4,6 +4,8 @@ pub use ratatui::text::*;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) const ELLIPSIS: &str = "…";
+
 /// Truncate a styled line to `width` columns, adding an ellipsis on the truncated side.
 /// Set `from_start` to preserve the suffix instead of the prefix. Grapheme clusters
 /// and span styles are preserved; a grapheme that does not fit stops traversal.
@@ -16,7 +18,7 @@ pub fn truncate_line(line: &mut Line<'_>, width: usize, from_start: bool) {
         return;
     }
 
-    let mut remaining = width - 1;
+    let mut remaining = width - ELLIPSIS.width();
     let mut spans = Vec::new();
     let mut exhausted = false;
     for index in 0..line.spans.len() {
@@ -53,9 +55,9 @@ pub fn truncate_line(line: &mut Line<'_>, width: usize, from_start: bool) {
     }
     if from_start {
         spans.reverse();
-        spans.insert(0, Span::raw("…"));
+        spans.insert(0, Span::raw(ELLIPSIS));
     } else {
-        spans.push(Span::raw("…"));
+        spans.push(Span::raw(ELLIPSIS));
     }
     line.spans = spans;
 }

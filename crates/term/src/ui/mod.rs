@@ -18,7 +18,7 @@ pub mod lsp;
 mod markdown;
 pub mod menu;
 pub mod overlay;
-mod panel;
+pub(crate) mod panel;
 mod pending;
 pub mod picker;
 pub mod popup;

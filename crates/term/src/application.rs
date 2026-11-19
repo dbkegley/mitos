@@ -6,6 +6,8 @@ use futures_util::Stream;
 use tui::backend::{Backend, BackendExt};
 use view::Editor;
 
+#[cfg(all(unix, feature = "agents"))]
+pub(crate) mod agent;
 mod configuration;
 mod events;
 mod input;
@@ -154,6 +156,9 @@ where
             if self.editor.should_close() {
                 return false;
             }
+
+            #[cfg(all(unix, feature = "agents"))]
+            self.check_agent_workspace();
 
             let mut frame_deadline = None;
             if self.render_state.requested.is_some() {

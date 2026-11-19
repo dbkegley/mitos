@@ -429,6 +429,8 @@ impl WorkspaceTrust {
 fn has_local_config(workspace: &Path) -> bool {
     workspace.join(".mitos").join("config.toml").exists()
         || workspace.join(".mitos").join("languages.toml").exists()
+        || (cfg!(all(unix, feature = "agents"))
+            && workspace.join(".mitos").join("agents.toml").exists())
         || workspace.join(".mitos").join("snippets.toml").exists()
         || std::fs::symlink_metadata(workspace.join(".mitos/snippets"))
             .is_ok_and(|metadata| metadata.is_dir())
@@ -666,6 +668,19 @@ mod test {
         }
         let mut f = fs::File::create(path).unwrap();
         f.write_all(contents.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn agents_config_only_affects_agent_builds() {
+        let directory = tempfile::tempdir().unwrap();
+        write_file(
+            &directory.path().join(".mitos/agents.toml"),
+            "enabled = true",
+        );
+        assert_eq!(
+            has_local_config(directory.path()),
+            cfg!(all(unix, feature = "agents"))
+        );
     }
 
     #[test]

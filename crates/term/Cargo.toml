@@ -35,6 +35,7 @@ assets = [
 
 [features]
 default = ["git", "jj"]
+agents = ["dep:agent", "workspace/agents", "dep:unicode-segmentation", "dep:unicode-width"]
 unicode-lines = ["core/unicode-lines", "view/unicode-lines"]
 # Enables process fixture binaries; application behavior is chosen at construction.
 integration = ["lsp/test-support"]
@@ -94,6 +95,8 @@ vcs.workspace = true
 loader.workspace = true
 
 anyhow.workspace = true
+unicode-segmentation = { workspace = true, optional = true }
+unicode-width = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "io-util", "io-std", "time", "process", "macros", "fs", "parking_lot"] }
 tui = { workspace = true, default-features = false, features = ["native"] }
 ui-core.workspace = true
@@ -138,6 +141,9 @@ windows-sys = { workspace = true, features = [
   "Win32_System_JobObjects",
   "Win32_System_Threading",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+agent = { path = "../agent", optional = true, features = ["codex"] }
 
 [target.'cfg(not(windows))'.dependencies]
 termina = { workspace = true, features = ["event-stream"] }

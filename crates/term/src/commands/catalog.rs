@@ -598,6 +598,30 @@ pub(super) const WRITE_NO_CODE_ACTIONS_FLAG: Flag = Flag {
 };
 
 pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
+    #[cfg(all(unix, feature = "agents"))]
+    TypableCommand {
+        name: "agent-approve",
+        aliases: &[],
+        doc: "Reopen a pending agent approval prompt.",
+        action: CommandAction::Committed(crate::application::agent::reopen_approval),
+        args: CommandArgs::new(&[], &[]),
+    },
+    #[cfg(all(unix, feature = "agents"))]
+    TypableCommand {
+        name: "agent-select",
+        aliases: &[],
+        doc: "Select a connected agent session or a loaded Codex thread.",
+        action: CommandAction::Committed(crate::application::agent::select_agent),
+        args: CommandArgs::new(&[], &[]),
+    },
+    #[cfg(all(unix, feature = "agents"))]
+    TypableCommand {
+        name: "agent-send",
+        aliases: &[],
+        doc: "Compose a message for the selected agent and attach the editor selection.",
+        action: CommandAction::Committed(crate::application::agent::send_to_agent),
+        args: CommandArgs::new(&[], &[]),
+    },
     TypableCommand {
         name: "exit",
         aliases: &["x", "xit"],

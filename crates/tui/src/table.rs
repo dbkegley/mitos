@@ -1,13 +1,14 @@
 //! Row preparation for suffix-preserving table truncation.
 //! Table construction, styling, selection, and rendering belong to Ratatui.
 
-use crate::text::truncate_line;
+use crate::text::{truncate_line, ELLIPSIS};
 use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::Style,
     text::{Span, Text},
     widgets::{Cell as RatatuiCell, Row as RatatuiRow},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -16,6 +17,7 @@ pub struct Cell<'a> {
     /// Cell contents; line height is determined by Ratatui during rendering.
     pub content: Text<'a>,
     prefix: Option<Span<'a>>,
+    trailing_graphemes: Option<usize>,
 }
 
 impl<'a> Cell<'a> {
@@ -23,6 +25,31 @@ impl<'a> Cell<'a> {
     pub fn with_prefix(mut self, prefix: Span<'a>) -> Self {
         self.prefix = Some(prefix);
         self
+    }
+
+    /// Sets a display limit while retaining the full cell text for matching.
+    pub fn with_trailing_graphemes(mut self, count: usize) -> Self {
+        self.trailing_graphemes = Some(count);
+        self
+    }
+
+    /// Applies the display limit after matching and before measuring column widths.
+    pub fn apply_display_limit(&mut self) {
+        let Some(limit) = self.trailing_graphemes.take() else {
+            return;
+        };
+        for line in &mut self.content.lines {
+            let mut remaining = limit;
+            for (index, span) in line.spans.iter_mut().enumerate().rev() {
+                let mut graphemes = span.content.grapheme_indices(true);
+                if let Some((start, grapheme)) = graphemes.by_ref().rev().nth(remaining) {
+                    span.content = span.content[start + grapheme.len()..].to_owned().into();
+                    line.spans.splice(..index, [Span::raw(ELLIPSIS)]);
+                    break;
+                }
+                remaining -= span.content.graphemes(true).count();
+            }
+        }
     }
 }
 
@@ -33,7 +60,7 @@ where
     fn from(content: T) -> Self {
         Self {
             content: content.into(),
-            prefix: None,
+            ..Default::default()
         }
     }
 }
@@ -198,6 +225,28 @@ mod tests {
             false,
         );
         assert_eq!(buffer, Buffer::with_lines(["…efghij …6789"]));
+    }
+
+    #[test]
+    fn display_limit_preserves_the_trailing_graphemes_and_styles() {
+        let suffix = "界e\u{301}12345678901234";
+        let style = Style::new().bold();
+        let mut cell = Cell::from(Line::from(vec![
+            Span::raw("/prefix"),
+            Span::styled(suffix, style),
+        ]))
+        .with_trailing_graphemes(16);
+        assert_eq!(
+            cell.content.lines[0].to_string(),
+            format!("/prefix{suffix}")
+        );
+        cell.apply_display_limit();
+        assert_eq!(cell.content.lines[0].to_string(), format!("…{suffix}"));
+        assert_eq!(cell.content.lines[0].spans.last().unwrap().style, style);
+
+        let mut cell = Cell::from("0123456789abcdef").with_trailing_graphemes(16);
+        cell.apply_display_limit();
+        assert_eq!(cell.content.lines[0].to_string(), "0123456789abcdef");
     }
 
     #[test]

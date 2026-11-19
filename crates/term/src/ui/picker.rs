@@ -1260,7 +1260,7 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                     unreachable!();
                 };
                 let mut cell = column.format(item.data, &self.results.editor_data);
-                let mut width = if column.filter {
+                if column.filter {
                     if matcher
                         .indices(
                             source_pattern.as_ref().unwrap_or_else(|| {
@@ -1281,7 +1281,6 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                     let mut current_span = String::new();
                     let mut current_style = tui::style::Style::default();
                     let mut grapheme_idx = 0u32;
-                    let mut width = 0;
 
                     let spans: &[Span] = cell
                         .content
@@ -1311,21 +1310,15 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                             current_span.push_str(grapheme);
                             grapheme_idx += 1;
                         }
-                        width += span.width();
                     }
 
                     span_list.push(Span::styled(current_span, current_style));
-                    cell = Cell::from(Line::from(span_list));
+                    cell.content = Line::from(span_list).into();
                     matcher_index += 1;
-                    width
-                } else {
-                    cell.content
-                        .lines
-                        .first()
-                        .map(|line| line.width())
-                        .unwrap_or_default()
-                };
+                }
 
+                cell.apply_display_limit();
+                let mut width = cell.content.lines.first().map_or(0, Line::width);
                 if let Some(prefix) = (column.prefix)(item.data, &self.results.editor_data) {
                     width += prefix.width();
                     cell = cell.with_prefix(prefix);

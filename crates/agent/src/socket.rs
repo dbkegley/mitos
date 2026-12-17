@@ -22,8 +22,12 @@ use view::callbacks::EditorCallbackSender;
 
 use crate::{
     read_frame, response, write_frame, AgentSession, SelectionSnapshot, APPROVAL_PENDING,
-    CONTEXT_METHOD, MAX_FRAME, SELECTION_METHOD, SELECTION_URI_PREFIX, WIRE_VERSION,
+    CONTEXT_METHOD, MAX_FRAME, REGISTER_METHOD, SELECTION_METHOD, SELECTION_URI_PREFIX,
+    WIRE_VERSION,
 };
+
+/// Each agent session keeps one connection while it has an identity.
+const MAX_CONNECTIONS: usize = 32;
 
 pub(crate) fn runtime_dir() -> Result<PathBuf> {
     // SAFETY: geteuid has no arguments or memory effects.
@@ -269,7 +273,7 @@ where
         loop {
             tokio::select! {
                 Some(_) = clients.join_next(), if !clients.is_empty() => {}
-                incoming = listener.accept(), if clients.len() < 4 => {
+                incoming = listener.accept(), if clients.len() < MAX_CONNECTIONS => {
                     let Ok((stream, _)) = incoming else { break };
                     let approve = approve.clone();
                     let sessions = sessions.clone();
@@ -300,7 +304,7 @@ struct Registration<'a> {
 }
 
 impl Registration<'_> {
-    fn register(&mut self, session: AgentSession) -> Result<Value> {
+    fn register(&mut self, session: AgentSession) -> Result<String> {
         let mut registry = self.sessions.inner.lock().unwrap();
         ensure!(!registry.closed, "editor disconnected");
         let sessions = &mut registry.sessions;
@@ -318,11 +322,11 @@ impl Registration<'_> {
         } else {
             sessions.push(session.clone());
         }
-        let reply = json!({"session_id": session.session_id, "approval": "approved"});
+        let session_id = session.session_id.clone();
         self.session = Some(session);
         drop(registry);
         (self.changed)();
-        Ok(reply)
+        Ok(session_id)
     }
 
     fn disconnect(&mut self) {
@@ -357,16 +361,18 @@ where
 {
     let mut stream = BufReader::new(stream);
     let mut approved = false;
-    let mut pending = None::<(Option<AgentSession>, mpsc::UnboundedReceiver<Approval>)>;
+    let mut pending = None::<mpsc::UnboundedReceiver<Approval>>;
     let mut registration = Registration {
         sessions,
         changed: &changed,
         session: None,
     };
     loop {
-        // Approved clients may wait between requests. Once a frame starts,
-        // require the rest of it to arrive promptly.
-        if (approved || pending.is_some()) && stream.fill_buf().await?.is_empty() {
+        // Registered or approved clients may wait between requests. Once a
+        // frame starts, require the rest of it to arrive promptly.
+        if (approved || pending.is_some() || registration.session.is_some())
+            && stream.fill_buf().await?.is_empty()
+        {
             break;
         }
         let Some(request) = timeout(Duration::from_secs(2), read_frame(&mut stream)).await?? else {
@@ -376,52 +382,46 @@ where
         let mut close = false;
         let result = match parse_request(request) {
             Err(error) => Err(error),
-            Ok(Request::Selection(uri)) => registration
-                .session
-                .as_ref()
-                .context("Register this agent session before reading selection attachments")
-                .and_then(|session| sessions.read_attachment(session, &uri))
-                .map(|snapshot| json!({"data": snapshot}))
-                .map_err(|err| (-32000, err.to_string())),
-            Ok(request) => {
-                if let Request::Configure(session) = &request
-                    && approved
-                    && registration
-                        .session
-                        .as_ref()
-                        .is_none_or(|current| current.address() != session.address())
+            // Registration makes a session reachable but grants no access.
+            Ok(Request::Register(session)) => {
+                if registration
+                    .session
+                    .as_ref()
+                    .is_some_and(|current| current.address() != session.address())
                 {
+                    // Approval covers the identity that the user saw.
                     registration.disconnect();
                     approved = false;
+                    pending = None;
                 }
-                let session = match &request {
-                    Request::Configure(session) => Some(session),
-                    _ => None,
-                };
+                registration
+                    .register(session)
+                    .map(|session_id| {
+                        json!({"data": {
+                            "session_id": session_id,
+                            "approval": if approved { "approved" } else { "required" },
+                        }})
+                    })
+                    .map_err(|err| (-32000, err.to_string()))
+            }
+            Ok(request) => {
                 let approval = if approved {
                     Approval::Yes
-                } else if let Some((pending_session, receiver)) = &mut pending
-                    && session.map(AgentSession::address)
-                        == pending_session.as_ref().map(AgentSession::address)
-                {
+                } else if let Some(receiver) = &mut pending {
                     match receiver.try_recv() {
                         Ok(decision) => decision,
                         Err(mpsc::error::TryRecvError::Empty) => Approval::Deferred,
                         Err(mpsc::error::TryRecvError::Disconnected) => Approval::No,
                     }
-                } else if pending.is_some() && session.is_none() {
-                    // A query cannot consume approval granted to a pending registration.
-                    Approval::Deferred
                 } else {
                     let (reply, mut receiver) = mpsc::unbounded_channel();
-                    pending = None;
-                    approve(session.cloned(), reply).await;
+                    approve(registration.session.clone(), reply).await;
                     let decision = timeout(Duration::from_secs(40), receiver.recv())
                         .await
                         .unwrap_or(Some(Approval::Deferred))
                         .unwrap_or(Approval::No);
                     if decision == Approval::Deferred {
-                        pending = Some((session.cloned(), receiver));
+                        pending = Some(receiver);
                     }
                     decision
                 };
@@ -430,8 +430,12 @@ where
                         pending = None;
                         approved = true;
                         let data = match request {
-                            Request::Configure(id) => registration.register(id),
-                            Request::Selection(_) => unreachable!("handled before approval"),
+                            Request::Register(_) => unreachable!("handled before approval"),
+                            Request::Selection(uri) => registration
+                                .session
+                                .as_ref()
+                                .context("Register this agent session before reading selection attachments")
+                                .and_then(|session| sessions.read_attachment(session, &uri)),
                             Request::Query(query_request) => {
                                 match timeout(Duration::from_secs(2), query(query_request)).await {
                                     Ok(result) => result,
@@ -490,6 +494,9 @@ fn parse_request(mut request: Value) -> std::result::Result<Request, (i32, Strin
                 .map(|uri| Request::Selection(uri.to_owned()))
                 .ok_or_else(|| (-32602, "expected a Mitos selection resource URI".into()))
         }
+        Some(REGISTER_METHOD) => {
+            return crate::tools::parse_registration(args).map_err(|err| (-32602, err.to_string()))
+        }
         Some(CONTEXT_METHOD) => Some(Tool::Focus),
         Some(name) => Tool::find(name),
         None => None,
@@ -534,21 +541,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_registration_can_be_approved_on_the_same_connection() -> Result<()> {
+    async fn registration_needs_no_approval_but_reads_wait_for_it() -> Result<()> {
         let (server, client) = tokio::io::duplex(4096);
         let sessions = SessionRegistry::default();
         let decision = RefCell::new(None::<mpsc::UnboundedSender<Approval>>);
         let exercise = async {
             let mut client = BufReader::new(client);
-            let configure = json!({
-                "jsonrpc": "2.0", "id": 1, "method": "configure",
-                "params": {"version": WIRE_VERSION, "arguments": {"session_id": "session"}},
-            });
+            let request = |method, arguments| {
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method,
+                    "params": {"version": WIRE_VERSION, "arguments": arguments},
+                })
+            };
+            write_frame(
+                client.get_mut(),
+                request("register", json!({"session_id": "session"})),
+            )
+            .await?;
+            let reply = read_frame(&mut client).await?.context("missing response")?;
+            assert_eq!(reply["result"]["data"]["approval"], "required");
+            assert_eq!(sessions.connected()[0].session_id, "session");
+
+            // A registered connection may stay idle without approval.
+            tokio::time::sleep(Duration::from_millis(2100)).await;
             for _ in 0..2 {
-                write_frame(client.get_mut(), configure.clone()).await?;
+                write_frame(client.get_mut(), request("focus", json!({}))).await?;
                 let reply = read_frame(&mut client).await?.context("missing response")?;
                 assert_eq!(reply["error"]["code"], APPROVAL_PENDING);
-                assert!(sessions.connected().is_empty());
             }
             assert!(decision
                 .borrow_mut()
@@ -556,13 +575,12 @@ mod tests {
                 .unwrap()
                 .send(Approval::Yes)
                 .is_ok());
-            write_frame(client.get_mut(), configure).await?;
+            write_frame(client.get_mut(), request("focus", json!({}))).await?;
             let reply = read_frame(&mut client).await?.context("missing response")?;
-            assert_eq!(reply["result"]["data"]["approval"], "approved");
-            assert_eq!(sessions.connected()[0].session_id, "session");
+            assert_eq!(reply["result"]["data"]["focused"], true);
             Ok(())
         };
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(5), async {
             tokio::try_join!(
                 serve(
                     server,
@@ -574,7 +592,7 @@ mod tests {
                         assert!(decision.borrow_mut().replace(reply).is_none());
                         std::future::ready(())
                     },
-                    |_| async { unreachable!() },
+                    |_| async { Ok(json!({"focused": true})) },
                 ),
                 exercise,
             )?;
@@ -582,6 +600,26 @@ mod tests {
         })
         .await??;
         assert!(sessions.connected().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unregistered_connections_must_not_idle() -> Result<()> {
+        let (server, client) = tokio::io::duplex(4096);
+        let sessions = SessionRegistry::default();
+        let result = timeout(
+            Duration::from_secs(5),
+            serve(
+                server,
+                &sessions,
+                || (),
+                |_, _| async { unreachable!() },
+                |_| async { unreachable!() },
+            ),
+        )
+        .await?;
+        assert!(result.is_err());
+        drop(client);
         Ok(())
     }
 
@@ -687,7 +725,7 @@ mod tests {
                 let mut first = BufReader::new(first);
                 let mut second = BufReader::new(second);
                 let codex = request(
-                    "configure",
+                    "register",
                     json!({
                         "session_id": "same-id", "harness": "codex", "label": "First agent",
                     }),
@@ -695,7 +733,7 @@ mod tests {
                 assert!(call(&mut first, codex.clone()).await?["result"].is_object());
                 assert!(call(&mut second, codex).await?["error"].is_object());
                 let other = request(
-                    "configure",
+                    "register",
                     json!({"session_id": "same-id", "harness": "other"}),
                 );
                 assert!(call(&mut second, other).await?["result"].is_object());
@@ -737,10 +775,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configure_tracks_changes_and_disconnects() -> Result<()> {
+    async fn a_new_identity_needs_fresh_approval_and_disconnects() -> Result<()> {
         let sessions = SessionRegistry::default();
         let approvals = Cell::new(0);
-        for ids in [&["first", "first", "second"][..], &["second"][..]] {
+        for steps in [
+            &[
+                ("first", "required"),
+                ("focus", ""),
+                ("first", "approved"),
+                ("second", "required"),
+                ("focus", ""),
+            ][..],
+            &[("second", "required")][..],
+        ] {
             let (server, client) = tokio::io::duplex(4096);
             tokio::try_join!(
                 serve(
@@ -752,38 +799,45 @@ mod tests {
                         reply.send(Approval::Yes).ok();
                         std::future::ready(())
                     },
-                    |_| async { unreachable!("configure does not query the editor") },
+                    |_| async { Ok(json!({"focused": true})) },
                 ),
                 async {
                     let mut client = BufReader::new(client);
-                    for &id in ids {
+                    for &(step, approval) in steps {
+                        let (method, arguments) = if step == "focus" {
+                            ("focus", json!({}))
+                        } else {
+                            ("register", json!({"session_id": step}))
+                        };
                         write_frame(
                             client.get_mut(),
                             json!({
-                                "jsonrpc": "2.0", "id": 1, "method": "configure",
-                                "params": {"version": WIRE_VERSION, "arguments": {"session_id": id}},
+                                "jsonrpc": "2.0", "id": 1, "method": method,
+                                "params": {"version": WIRE_VERSION, "arguments": arguments},
                             }),
-                        ).await?;
+                        )
+                        .await?;
                         let reply = timeout(Duration::from_secs(2), read_frame(&mut client))
                             .await??
-                            .context("missing configure reply")?;
+                            .context("missing reply")?;
+                        if step == "focus" {
+                            assert_eq!(reply["result"]["data"]["focused"], true);
+                            continue;
+                        }
                         assert_eq!(
                             reply["result"]["data"],
-                            json!({"session_id": id, "approval": "approved"})
+                            json!({"session_id": step, "approval": approval})
                         );
                         let sessions = sessions.connected();
                         assert_eq!(sessions.len(), 1);
-                        assert_eq!(sessions[0].session_id, id);
-                        if id == "first" {
-                            assert_eq!(approvals.get(), 1);
-                        }
+                        assert_eq!(sessions[0].session_id, step);
                     }
                     Ok(())
                 },
             )?;
             assert!(sessions.connected().is_empty());
         }
-        assert_eq!(approvals.get(), 3);
+        assert_eq!(approvals.get(), 2);
         Ok(())
     }
 }

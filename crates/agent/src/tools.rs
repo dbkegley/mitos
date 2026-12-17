@@ -10,16 +10,14 @@ pub(crate) enum Tool {
     Buffers,
     ReadBuffer,
     Diagnostics,
-    Configure,
 }
 
 impl Tool {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::Focus,
         Self::Buffers,
         Self::ReadBuffer,
         Self::Diagnostics,
-        Self::Configure,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -28,7 +26,6 @@ impl Tool {
             Self::Buffers => "buffers",
             Self::ReadBuffer => "read_buffer",
             Self::Diagnostics => "diagnostics",
-            Self::Configure => "configure",
         }
     }
 
@@ -63,25 +60,13 @@ impl Tool {
                     "all": {"type": "boolean", "description": "Include all open buffers. Omit path and buffer_id when true."}
                 }),
             ),
-            Self::Configure => (
-                "Register your harness session ID as a return address. Call again if it changes. A new connection or a changed ID requires editor approval.",
-                json!({"session_id": {
-                    "type": "string", "minLength": 1, "maxLength": MAX_SESSION_ID_LEN,
-                    "description": "Your current harness session ID, as supplied by the harness."
-                }, "harness": {"type": "string", "description": "Name of the agent harness, if known."},
-                "label": {"type": "string", "description": "Display name for the session, if available."}}),
-            ),
         };
-        let mut input_schema =
+        let input_schema =
             json!({"type": "object", "properties": properties, "additionalProperties": false});
-        let configure = matches!(self, Self::Configure);
-        if configure {
-            input_schema["required"] = json!(["session_id"]);
-        }
         json!({
             "name": self.name(), "description": description, "inputSchema": input_schema,
             "annotations": {
-                "readOnlyHint": !configure, "idempotentHint": true,
+                "readOnlyHint": true, "idempotentHint": true,
                 "destructiveHint": false, "openWorldHint": false
             }
         })
@@ -133,31 +118,33 @@ impl Tool {
                     Query::Diagnostics(Some(target))
                 }
             }
-            Self::Configure => {
-                let session: AgentSession = serde_json::from_value(arguments)?;
-                for value in std::iter::once(&session.session_id)
-                    .chain(session.harness.iter())
-                    .chain(session.label.iter())
-                {
-                    ensure!(
-                        !value.trim().is_empty()
-                            && value.chars().count() <= MAX_SESSION_ID_LEN
-                            && !value.chars().any(char::is_control),
-                        "expected a nonblank session field of at most {MAX_SESSION_ID_LEN} characters without control characters"
-                    );
-                }
-                return Ok(Request::Configure(session));
-            }
         }))
     }
 }
 
 const MAX_SESSION_ID_LEN: usize = 256;
 
+/// Parses the identity that an adapter registers on the editor socket.
+pub(crate) fn parse_registration(arguments: Value) -> Result<Request> {
+    let session: AgentSession = serde_json::from_value(arguments)?;
+    for value in std::iter::once(&session.session_id)
+        .chain(session.harness.iter())
+        .chain(session.label.iter())
+    {
+        ensure!(
+            !value.trim().is_empty()
+                && value.chars().count() <= MAX_SESSION_ID_LEN
+                && !value.chars().any(char::is_control),
+            "expected a nonblank session field of at most {MAX_SESSION_ID_LEN} characters without control characters"
+        );
+    }
+    Ok(Request::Register(session))
+}
+
 pub(crate) enum Request {
     Selection(String),
     Query(Query),
-    Configure(AgentSession),
+    Register(AgentSession),
 }
 
 #[derive(Deserialize)]

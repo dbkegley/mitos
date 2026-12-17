@@ -1,5 +1,7 @@
 //! Session discovery and destination policy shared by all frontends.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
 
 use crate::AgentSession;
 
@@ -9,6 +11,8 @@ pub struct Candidate {
     pub cwd: Option<PathBuf>,
     pub status: Option<String>,
     pub current: bool,
+    /// The session has a live Mitos MCP connection.
+    pub connected: bool,
     same_cwd: bool,
     has_label: bool,
 }
@@ -17,6 +21,93 @@ impl Candidate {
     pub fn discovered(&self) -> bool {
         self.cwd.is_some()
     }
+
+    /// Whether `:agent-send` can deliver to this session. Codex delivery goes
+    /// through the App Server, but every other harness needs the MCP connection.
+    fn can_send(&self) -> bool {
+        self.connected
+            || (cfg!(feature = "codex") && self.session.harness.as_deref() == Some("codex"))
+    }
+}
+
+struct Found {
+    harness: &'static str,
+    id: String,
+    cwd: PathBuf,
+    name: Option<String>,
+    preview: Option<String>,
+    status: String,
+}
+
+impl Found {
+    fn candidate(self, cwd: &Path) -> Candidate {
+        let directory = self.cwd.canonicalize().unwrap_or(self.cwd);
+        let name = self.name.filter(|name| !name.trim().is_empty());
+        let preview = self.preview.filter(|preview| !preview.trim().is_empty());
+        Candidate {
+            same_cwd: directory == cwd,
+            has_label: name.is_some(),
+            session: AgentSession {
+                session_id: self.id,
+                harness: Some(self.harness.into()),
+                label: name.or(preview),
+            },
+            current: false,
+            cwd: Some(directory),
+            status: Some(self.status),
+            connected: false,
+        }
+    }
+}
+
+#[cfg(feature = "codex")]
+async fn codex(cwd: &Path) -> Result<Vec<Candidate>> {
+    let threads = crate::codex::loaded_threads()
+        .await
+        .context("Codex discovery")?;
+    Ok(threads
+        .into_iter()
+        .map(|thread| {
+            Found {
+                harness: "codex",
+                id: thread.id,
+                cwd: thread.cwd,
+                name: thread.name,
+                preview: Some(thread.preview),
+                status: thread.status.kind,
+            }
+            .candidate(cwd)
+        })
+        .collect())
+}
+
+#[cfg(not(feature = "codex"))]
+async fn codex(_: &Path) -> Result<Vec<Candidate>> {
+    Ok(Vec::new())
+}
+
+async fn claude(cwd: &Path) -> Result<Vec<Candidate>> {
+    let sessions = crate::claude::sessions()
+        .await
+        .context("Claude Code discovery")?;
+    Ok(sessions
+        .into_iter()
+        .filter_map(|session| {
+            Some(
+                Found {
+                    harness: "claude",
+                    id: session.session_id?,
+                    cwd: session.cwd,
+                    // Claude Code names most sessions automatically, so a name
+                    // ranks like a Codex preview, not like a chosen label.
+                    name: None,
+                    preview: session.name,
+                    status: session.status.unwrap_or_default(),
+                }
+                .candidate(cwd),
+            )
+        })
+        .collect())
 }
 
 #[derive(Default)]
@@ -26,41 +117,21 @@ pub struct Discovery {
 }
 
 impl Discovery {
-    #[cfg(feature = "codex")]
-    pub async fn discover(cwd: &std::path::Path) -> Self {
-        match crate::codex::loaded_threads().await {
-            Ok(threads) => Self {
-                candidates: {
-                    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
-                    threads
-                        .into_iter()
-                        .map(|thread| {
-                            let directory = thread.cwd.canonicalize().unwrap_or(thread.cwd);
-                            let name = thread.name.filter(|name| !name.trim().is_empty());
-                            Candidate {
-                                same_cwd: directory == cwd,
-                                has_label: name.is_some(),
-                                session: AgentSession {
-                                    session_id: thread.id,
-                                    harness: Some("codex".into()),
-                                    label: name.or_else(|| {
-                                        (!thread.preview.is_empty()).then_some(thread.preview)
-                                    }),
-                                },
-                                current: false,
-                                cwd: Some(directory),
-                                status: Some(thread.status.kind),
-                            }
-                        })
-                        .collect()
-                },
-                error: None,
-            },
-            Err(error) => Self {
-                error: Some(error.context("Codex discovery")),
-                ..Self::default()
-            },
+    pub async fn discover(cwd: &Path) -> Self {
+        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+        let (codex, claude) = tokio::join!(codex(&cwd), claude(&cwd));
+        let mut discovery = Self::default();
+        let mut errors = Vec::new();
+        for result in [codex, claude] {
+            match result {
+                Ok(candidates) => discovery.candidates.extend(candidates),
+                Err(error) => errors.push(format!("{error:#}")),
+            }
         }
+        if !errors.is_empty() {
+            discovery.error = Some(anyhow::anyhow!(errors.join("; ")));
+        }
+        discovery
     }
 
     pub fn target(
@@ -83,6 +154,7 @@ impl Discovery {
                 .iter_mut()
                 .find(|row| row.session.address() == session.address())
             {
+                row.connected = true;
                 if !row.has_label && session.label.is_some() {
                     row.session.label = session.label;
                     row.has_label = true;
@@ -95,6 +167,7 @@ impl Discovery {
                     status: None,
                     same_cwd: false,
                     current: false,
+                    connected: true,
                 });
             }
         }
@@ -110,6 +183,7 @@ impl Discovery {
                 same_cwd: false,
                 has_label: selected.label.is_some(),
                 current: false,
+                connected: false,
             });
         }
         rows.sort_by(|a, b| {
@@ -124,11 +198,12 @@ impl Discovery {
             rows.iter()
                 .position(|row| row.session.address() == selected.address())
         } else {
-            rows.split_first().and_then(|(first, rest)| {
+            let mut sendable = rows.iter().enumerate().filter(|(_, row)| row.can_send());
+            sendable.next().and_then(|(index, first)| {
                 let ambiguous = first.has_label
                     && first.cwd.is_some()
-                    && rest.iter().any(|row| row.has_label && row.cwd == first.cwd);
-                (!ambiguous).then_some(0)
+                    && sendable.any(|(_, row)| row.has_label && row.cwd == first.cwd);
+                (!ambiguous).then_some(index)
             })
         };
         if let Some(index) = current {
@@ -154,9 +229,12 @@ mod tests {
             status: Some("idle".into()),
             same_cwd,
             has_label: false,
+            connected: false,
         }
     }
 
+    // Codex rows can receive prompts only in builds with Codex support.
+    #[cfg(feature = "codex")]
     #[test]
     fn working_directory_takes_priority_over_labels_and_other_registrations() {
         let inside = row("inside", true);
@@ -187,6 +265,8 @@ mod tests {
         assert_eq!(current, Some(1));
     }
 
+    // Codex rows can receive prompts only in builds with Codex support.
+    #[cfg(feature = "codex")]
     #[test]
     fn a_label_wins_within_a_directory_and_multiple_labels_require_a_choice() {
         let first = row("first", true);
@@ -216,6 +296,43 @@ mod tests {
         );
     }
 
+    // Codex rows can receive prompts only in builds with Codex support.
+    #[cfg(feature = "codex")]
+    #[test]
+    fn claude_sessions_become_the_default_only_when_connected() {
+        let codex = row("thread", true);
+        let mut claude = row("conversation", true);
+        claude.session.harness = Some("claude".into());
+        let discovery = Discovery {
+            candidates: vec![codex.clone(), claude.clone()],
+            error: None,
+        };
+        let (rows, current) = discovery.resolve(vec![], None);
+        assert_eq!(rows[0].session, claude.session);
+        assert!(!rows[0].connected);
+        assert_eq!(current, Some(1));
+        assert_eq!(discovery.target(vec![], None), Some(codex.session));
+
+        let mut connected = claude.session.clone();
+        connected.label = Some("Registered".into());
+        let (rows, current) = discovery.resolve(vec![connected.clone()], None);
+        assert!(rows[0].connected && !rows[1].connected);
+        assert_eq!(current, Some(0));
+        assert_eq!(rows[0].session, connected);
+
+        let only_claude = Discovery {
+            candidates: vec![claude.clone()],
+            error: None,
+        };
+        assert_eq!(only_claude.target(vec![], None), None);
+        assert_eq!(
+            only_claude.target(vec![], Some(&claude.session)),
+            Some(claude.session)
+        );
+    }
+
+    // Codex rows can receive prompts only in builds with Codex support.
+    #[cfg(feature = "codex")]
     #[test]
     fn sessions_in_other_directories_can_supply_a_default() {
         let mut discovery = Discovery {

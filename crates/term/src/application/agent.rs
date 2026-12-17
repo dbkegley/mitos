@@ -170,6 +170,10 @@ pub(crate) fn select_agent(cx: &mut Context, _: command_line::Args) -> Result<()
                     crate::ui::PickerColumn::new("harness", |row: &AgentRow, _| {
                         row.session.harness.as_deref().unwrap_or("Unknown").into()
                     }),
+                    crate::ui::PickerColumn::new("connected", |row: &AgentRow, _| {
+                        if row.connected { "yes" } else { "" }.into()
+                    })
+                    .without_filtering(),
                     crate::ui::PickerColumn::new("label", |row: &AgentRow, _| {
                         row.session.label.as_deref().unwrap_or("").into()
                     }),
@@ -185,7 +189,7 @@ pub(crate) fn select_agent(cx: &mut Context, _: command_line::Args) -> Result<()
                         row.session.session_id.as_str().into()
                     }),
                 ],
-                2,
+                3,
                 rows,
                 (),
                 move |cx, row, _| {

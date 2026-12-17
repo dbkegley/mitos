@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+mod claude;
 mod client;
 #[cfg(feature = "codex")]
 mod codex;
@@ -34,6 +35,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const CONTEXT_METHOD: &str = "context";
+const REGISTER_METHOD: &str = "register";
 const APPROVAL_PENDING: i32 = -32001;
 const SELECTION_METHOD: &str = "selection_snapshot";
 const SELECTION_URI_PREFIX: &str = "mitos://selection/";

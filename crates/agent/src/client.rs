@@ -340,9 +340,6 @@ async fn read_mcp_resource(
     let (method, args) = if uri == CONTEXT_URI {
         (CONTEXT_METHOD, Value::Null)
     } else if uri.starts_with(SELECTION_URI_PREFIX) {
-        if client.registration.is_none() {
-            return Err((-32000, "This session is not registered with Mitos. Call any Mitos tool, then retry reading this selection".into()));
-        }
         (SELECTION_METHOD, json!({"uri": uri}))
     } else {
         return Err((-32002, "unknown editor resource".into()));
@@ -661,7 +658,8 @@ mod tests {
     #[tokio::test]
     async fn claude_sessions_register_at_startup_and_forget_a_rejected_identity() -> Result<()> {
         let (first, first_editor) = io::duplex(4096);
-        let mut client = test_client([first]);
+        let (second, second_editor) = io::duplex(4096);
+        let mut client = test_client([first, second]);
         let (mut agent, adapter_input, adapter_output) = agent();
         let exercise = async {
             let mut first_editor = BufReader::new(first_editor);
@@ -687,17 +685,32 @@ mod tests {
                 )),
             )
             .await?;
-            let reply = agent
-                .call(
+            // A selection URI needs no identity, so the read reconnects
+            // without registering and reaches the editor.
+            agent
+                .send(
                     2,
                     "resources/read",
                     json!({"uri": "mitos://selection/test"}),
                 )
                 .await?;
-            assert!(reply["error"]["message"]
+            let mut second_editor = BufReader::new(second_editor);
+            let read = editor_request(&mut second_editor, SELECTION_METHOD).await?;
+            assert_eq!(
+                read["params"]["arguments"]["uri"],
+                "mitos://selection/test"
+            );
+            editor_reply(
+                &mut second_editor,
+                &read,
+                Ok(json!({"data": {"ranges": [{"text": "shared"}]}})),
+            )
+            .await?;
+            let reply = agent.reply().await?;
+            assert!(reply["result"]["contents"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("not registered"));
+                .contains("shared"));
             agent.output.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };

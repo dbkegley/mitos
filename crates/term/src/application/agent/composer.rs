@@ -156,7 +156,7 @@ impl Composer {
             .selection
             .as_ref()
             .context("No editor selection is available")?;
-        let attachment = self.registry.attach(&self.target, snapshot)?;
+        let attachment = self.registry.attach(snapshot)?;
         let reference = format!("@{}", attachment.uri());
         for mention in mentions.into_iter().rev() {
             message.replace_range(mention, &reference);

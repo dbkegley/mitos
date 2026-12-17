@@ -38,9 +38,9 @@ The approval prompt shows the harness and session ID that the connection registe
 
 Use `:agent-select` to see registered sessions and their harnesses in a compact picker. An asterisk in the Active column marks the destination `:agent-send` will use. Labels come from Codex thread names and Claude Code session names. The session ID and harness identify the destination for `:agent-send`. Editor reads work without registration.
 
-Two changes are planned. First, a selection URI will act as its own access key, so any approved connection that presents it can read the snapshot. Second, the editor will correct a stale Claude Code session ID after `/clear`. It will match the parent process of the adapter to the `pid` field from `claude agents --json`.
+One change is planned. The editor will correct a stale Claude Code session ID after `/clear`. It will match the parent process of the adapter to the `pid` field from `claude agents --json`.
 
-The picker also discovers live threads from the local Codex App Server daemon, including threads with no turns. Threads matching the editor's working directory appear first. A discovered thread can be selected before it has an MCP connection. Plain prompts can be sent to a selected thread immediately. Reading a shared selection requires an approved MCP connection for that thread.
+The picker also discovers live threads from the local Codex App Server daemon, including threads with no turns. Threads matching the editor's working directory appear first. A discovered thread can be selected before it has an MCP connection. Plain prompts can be sent to a selected thread immediately. Reading a shared selection requires an approved MCP connection.
 
 The picker also lists running interactive Claude Code sessions from `claude agents --json`. If your Claude Code configuration turns off the agent view, the list still works. Mitos passes `--settings '{"disableAgentView":false}'` for this query only. The picker does not show background sessions. Claude Code names most sessions automatically, so a session name ranks like a Codex prompt preview. Mitos cannot deliver a prompt to a Claude Code session yet. A discovered Claude Code session becomes the default destination only after it has a live MCP connection. You can still select one explicitly. The connected column marks each session with a live MCP connection, for Codex and for Claude Code.
 
@@ -137,7 +137,7 @@ Run `:agent-send` to open the composer. An explicit choice in `:agent-select` ta
 
 The composer captures a local snapshot of the current selection, including unsaved changes, when it opens. Type `@` to open the resource completion menu. It uses the same `[keys.menu]` bindings as editor completion, with Enter to accept and Esc to dismiss by default. You can also type the full mention.
 
-Sending plain text requires no MCP approval. Sending `@selection` queues a reference. The editor asks for approval when the target session first tries to read it. Mitos expands each mention in place to `@mitos://selection/<id>`. Only the target session can read the snapshot, which survives edits and reconnection for the life of the workspace listener. If delivery fails, Mitos removes the resource and keeps the draft.
+Sending plain text requires no MCP approval. Sending `@selection` queues a reference. The editor asks for approval when the agent first tries to read it on an unapproved connection. Mitos expands each mention in place to `@mitos://selection/<id>`, where `<id>` is a random UUID. The URI is the access key for the snapshot. Any approved connection that presents the URI can read the snapshot, with or without a registration. Thus a Codex thread can read a selection as its first Mitos request, before it has an identity. The snapshot survives edits and reconnection for the life of the workspace listener. If delivery fails, Mitos removes the resource and keeps the draft.
 
 ## Future work: Send through ACP
 

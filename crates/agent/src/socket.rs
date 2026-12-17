@@ -129,7 +129,8 @@ impl Drop for Attachment {
 struct Registry {
     closed: bool,
     sessions: Vec<AgentSession>,
-    snapshots: HashMap<String, (AgentSession, Value)>,
+    /// Selection snapshots by URI. The random URI is the access key.
+    snapshots: HashMap<String, Value>,
 }
 
 impl SessionRegistry {
@@ -156,11 +157,7 @@ impl SessionRegistry {
             .any(|session| session.address() == target.address())
     }
 
-    pub fn attach(
-        &self,
-        target: &AgentSession,
-        snapshot: &SelectionSnapshot,
-    ) -> Result<Attachment> {
+    pub fn attach(&self, snapshot: &SelectionSnapshot) -> Result<Attachment> {
         let uri = format!("{SELECTION_URI_PREFIX}{}", uuid::Uuid::new_v4());
         let snapshot = snapshot.value()?;
         // MCP encodes the JSON snapshot in a text field, which adds another layer of escaping.
@@ -171,9 +168,7 @@ impl SessionRegistry {
         );
         let mut registry = self.inner.lock().unwrap();
         ensure!(!registry.closed, "The Mitos attachment registry is closed");
-        registry
-            .snapshots
-            .insert(uri.clone(), (target.clone(), snapshot));
+        registry.snapshots.insert(uri.clone(), snapshot);
         Ok(Attachment {
             registry: self.clone(),
             uri,
@@ -181,15 +176,15 @@ impl SessionRegistry {
         })
     }
 
-    fn read_attachment(&self, session: &AgentSession, uri: &str) -> Result<Value> {
+    /// Any approved connection that presents the URI can read the snapshot.
+    fn read_attachment(&self, uri: &str) -> Result<Value> {
         self.inner
             .lock()
             .unwrap()
             .snapshots
             .get(uri)
-            .filter(|(target, _)| target.address() == session.address())
-            .map(|(_, snapshot)| snapshot.clone())
-            .context("Selection attachment is unavailable for this session")
+            .cloned()
+            .context("Selection attachment is unavailable")
     }
 }
 
@@ -431,11 +426,7 @@ where
                         approved = true;
                         let data = match request {
                             Request::Register(_) => unreachable!("handled before approval"),
-                            Request::Selection(uri) => registration
-                                .session
-                                .as_ref()
-                                .context("Register this agent session before reading selection attachments")
-                                .and_then(|session| sessions.read_attachment(session, &uri)),
+                            Request::Selection(uri) => sessions.read_attachment(&uri),
                             Request::Query(query_request) => {
                                 match timeout(Duration::from_secs(2), query(query_request)).await {
                                     Ok(result) => result,
@@ -511,30 +502,18 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     #[test]
-    fn approval_can_follow_capture_and_only_delivered_attachments_persist() -> Result<()> {
+    fn only_delivered_attachments_persist() -> Result<()> {
         let registry = SessionRegistry::default();
-        let session = AgentSession {
-            harness: Some("codex".into()),
-            session_id: "thread".into(),
-            label: None,
-        };
         let snapshot = SelectionSnapshot::fixture();
-        let sent = registry.attach(&session, &snapshot)?;
-        assert!(!registry.is_connected(&session));
+        let sent = registry.attach(&snapshot)?;
         let uri = sent.uri().to_owned();
         sent.delivered();
-        let mut registration = Registration {
-            sessions: &registry,
-            session: None,
-            changed: &|| (),
-        };
-        registration.register(session.clone())?;
-        let failed = registry.attach(&session, &snapshot)?;
+        let failed = registry.attach(&snapshot)?;
         let failed_uri = failed.uri().to_owned();
         drop(failed);
-        assert!(registry.read_attachment(&session, &failed_uri).is_err());
+        assert!(registry.read_attachment(&failed_uri).is_err());
         assert_eq!(
-            registry.read_attachment(&session, &uri)?["ranges"][0]["text"],
+            registry.read_attachment(&uri)?["ranges"][0]["text"],
             "original"
         );
         Ok(())
@@ -748,12 +727,18 @@ mod tests {
                     .lock()
                     .unwrap()
                     .snapshots
-                    .insert(uri.clone(), (connected[0].clone(), snapshot.clone()));
+                    .insert(uri.clone(), snapshot.clone());
+                // The URI is the access key, so every approved connection can read it.
                 let read = request(SELECTION_METHOD, json!({"uri": uri}));
-                let own = call(&mut first, read.clone()).await?;
-                assert_eq!(own["result"]["data"], snapshot);
-                let denied = call(&mut second, read).await?;
-                assert!(denied["error"].is_object());
+                for client in [&mut first, &mut second] {
+                    let reply = call(client, read.clone()).await?;
+                    assert_eq!(reply["result"]["data"], snapshot);
+                }
+                let unknown = request(
+                    SELECTION_METHOD,
+                    json!({"uri": format!("{SELECTION_URI_PREFIX}other")}),
+                );
+                assert!(call(&mut first, unknown).await?["error"].is_object());
                 for client in [&mut first, &mut second] {
                     let reply = call(client, request("focus", json!({}))).await?;
                     assert_eq!(reply["result"]["data"]["focused"], true);

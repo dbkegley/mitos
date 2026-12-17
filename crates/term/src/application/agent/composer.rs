@@ -96,7 +96,7 @@ impl Composer {
         if self.draft.trim().is_empty() {
             bail!("Enter a message to send");
         }
-        let sender = super::load_config(cx.editor)?.sender(&self.target)?;
+        let sender = super::load_config(cx.editor)?.sender(&self.target, &self.registry)?;
         let (message, attachment) = self.message()?;
         if attachment.is_some() && cx.jobs.agent.server.is_none() {
             bail!("Selection attachments require this editor to own the workspace agent socket");
@@ -120,6 +120,7 @@ impl Composer {
                         compositor.remove(ID);
                         let harness = match target.harness.as_deref() {
                             Some("codex") => "Codex",
+                            Some("claude") => "Claude Code",
                             Some(harness) => harness,
                             None => "agent",
                         };

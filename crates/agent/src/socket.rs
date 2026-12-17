@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use crate::editor::query_on_editor;
 use crate::tools::{Query, Request, Tool};
@@ -22,7 +22,7 @@ use view::callbacks::EditorCallbackSender;
 
 use crate::{
     read_frame, response, write_frame, AgentSession, SelectionSnapshot, APPROVAL_PENDING,
-    CONTEXT_METHOD, MAX_FRAME, REGISTER_METHOD, SELECTION_METHOD, SELECTION_URI_PREFIX,
+    CONTEXT_METHOD, DELIVER_METHOD, MAX_FRAME, REGISTER_METHOD, SELECTION_METHOD, SELECTION_URI_PREFIX,
     WIRE_VERSION,
 };
 
@@ -128,7 +128,7 @@ impl Drop for Attachment {
 #[derive(Default)]
 struct Registry {
     closed: bool,
-    sessions: Vec<AgentSession>,
+    sessions: Vec<Connected>,
     /// Selection snapshots by URI. The random URI is the access key.
     snapshots: HashMap<String, Value>,
 }
@@ -143,7 +143,9 @@ impl SessionRegistry {
     }
 
     pub fn connected(&self) -> Vec<AgentSession> {
-        let mut sessions = self.inner.lock().unwrap().sessions.clone();
+        let mut sessions: Vec<_> = (self.inner.lock().unwrap().sessions.iter())
+            .map(|entry| entry.session.clone())
+            .collect();
         sessions.sort_by(|a, b| a.address().cmp(&b.address()));
         sessions
     }
@@ -154,7 +156,32 @@ impl SessionRegistry {
             .unwrap()
             .sessions
             .iter()
-            .any(|session| session.address() == target.address())
+            .any(|entry| entry.session.address() == target.address())
+    }
+
+    /// Passes a prompt to the adapter connection that the target session
+    /// registered. Succeeds when the adapter acknowledges the prompt.
+    pub async fn deliver(&self, target: &AgentSession, prompt: &str) -> Result<()> {
+        ensure!(
+            serde_json::to_string(prompt)?.len() < MAX_FRAME - 1024,
+            "The prompt is too large to send"
+        );
+        let outbox = (self.inner.lock().unwrap().sessions.iter())
+            .find(|entry| entry.session.address() == target.address())
+            .map(|entry| entry.outbox.clone())
+            .context("The agent session has no Mitos MCP connection")?;
+        let (reply, acknowledged) = oneshot::channel();
+        outbox
+            .try_send(Push {
+                session: target.clone(),
+                prompt: prompt.to_owned(),
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("The agent session has too many queued prompts"))?;
+        timeout(DELIVERY_TIMEOUT, acknowledged)
+            .await
+            .map_err(|_| anyhow::anyhow!("The agent session did not acknowledge the prompt"))?
+            .map_err(|_| anyhow::anyhow!("The agent session closed its Mitos connection"))?
     }
 
     pub fn attach(&self, snapshot: &SelectionSnapshot) -> Result<Attachment> {
@@ -292,9 +319,23 @@ where
     }))
 }
 
+/// A prompt for a registered adapter, which passes it to its agent session.
+struct Push {
+    session: AgentSession,
+    prompt: String,
+    reply: oneshot::Sender<Result<()>>,
+}
+
+/// A registered session and the queue of prompts for its connection.
+struct Connected {
+    session: AgentSession,
+    outbox: mpsc::Sender<Push>,
+}
+
 struct Registration<'a> {
     sessions: &'a SessionRegistry,
     changed: &'a (dyn Fn() + Sync),
+    outbox: mpsc::Sender<Push>,
     session: Option<AgentSession>,
 }
 
@@ -305,7 +346,7 @@ impl Registration<'_> {
         let sessions = &mut registry.sessions;
         let existing = sessions
             .iter_mut()
-            .find(|entry| entry.address() == session.address());
+            .find(|entry| entry.session.address() == session.address());
         if let Some(existing) = existing {
             ensure!(
                 self.session
@@ -313,9 +354,12 @@ impl Registration<'_> {
                     .is_some_and(|current| current.address() == session.address()),
                 "session ID is already registered on another connection"
             );
-            *existing = session.clone();
+            existing.session = session.clone();
         } else {
-            sessions.push(session.clone());
+            sessions.push(Connected {
+                session: session.clone(),
+                outbox: self.outbox.clone(),
+            });
         }
         let session_id = session.session_id.clone();
         self.session = Some(session);
@@ -331,15 +375,44 @@ impl Registration<'_> {
                 .lock()
                 .unwrap()
                 .sessions
-                .retain(|entry| entry.address() != session.address());
+                .retain(|entry| entry.session.address() != session.address());
             (self.changed)();
         }
+    }
+
+    fn holds(&self, session: &AgentSession) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|current| current.address() == session.address())
     }
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+/// How long one frame may take to arrive or to send.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a read waits for the first approval decision before the adapter
+/// learns that approval is pending.
+const APPROVAL_WAIT: Duration = Duration::from_secs(40);
+/// How long a prompt may wait for the adapter's acknowledgement.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the connection loop does after one event.
+enum Step {
+    Reply(Value, std::result::Result<Value, (i32, String)>),
+    Decide(Value, Request, Approval),
+}
+
+/// Completes with the next approval decision. A closed decision channel
+/// means No.
+async fn next_decision(pending: &mut Option<mpsc::UnboundedReceiver<Approval>>) -> Approval {
+    match pending {
+        Some(receiver) => receiver.recv().await.unwrap_or(Approval::No),
+        None => std::future::pending().await,
     }
 }
 
@@ -354,103 +427,151 @@ where
     A: Future<Output = ()>,
     Q: Future<Output = Result<Value>>,
 {
+    let query = &query;
+    let read = |request: Request| async move {
+        let data = match request {
+            Request::Register(_) => unreachable!("registration needs no approval"),
+            Request::Selection(uri) => sessions.read_attachment(&uri),
+            Request::Query(request) => timeout(FRAME_TIMEOUT, query(request))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("editor context request timed out"))),
+        };
+        data.map(|data| json!({"data": data}))
+            .map_err(|err| (-32000, err.to_string()))
+    };
     let mut stream = BufReader::new(stream);
+    let (outbox, mut pushes) = mpsc::channel(8);
     let mut approved = false;
     let mut pending = None::<mpsc::UnboundedReceiver<Approval>>;
+    // A read that waits for the first approval decision on this connection.
+    let mut waiting = None::<(Value, Request, Instant)>;
+    let mut deliveries = HashMap::<u64, oneshot::Sender<Result<()>>>::new();
+    let mut next_delivery = 0;
     let mut registration = Registration {
         sessions,
         changed: &changed,
+        outbox,
         session: None,
     };
     loop {
         // Registered or approved clients may wait between requests. Once a
         // frame starts, require the rest of it to arrive promptly.
-        if (approved || pending.is_some() || registration.session.is_some())
-            && stream.fill_buf().await?.is_empty()
-        {
-            break;
-        }
-        let Some(request) = timeout(Duration::from_secs(2), read_frame(&mut stream)).await?? else {
-            break;
+        let may_idle = approved || pending.is_some() || registration.session.is_some();
+        let deadline = waiting.as_ref().map(|(_, _, deadline)| *deadline);
+        // Each branch writes whole frames, so replies and pushes never
+        // interleave on the socket.
+        let step = tokio::select! {
+            ready = stream.fill_buf() => {
+                if ready?.is_empty() {
+                    break;
+                }
+                let frame = timeout(FRAME_TIMEOUT, read_frame(&mut stream))
+                    .await??
+                    .context("the adapter closed the connection inside a frame")?;
+                if frame.get("method").is_none() {
+                    // The adapter acknowledges a pushed prompt.
+                    if let Some(reply) = frame["id"].as_u64().and_then(|id| deliveries.remove(&id)) {
+                        let _ = reply.send(match frame["error"]["message"].as_str() {
+                            Some(message) => Err(anyhow::anyhow!("{message}")),
+                            None => Ok(()),
+                        });
+                    }
+                    continue;
+                }
+                ensure!(waiting.is_none(), "the adapter sent a request before the previous reply");
+                let id = frame["id"].clone();
+                match parse_request(frame) {
+                    Err(error) => Step::Reply(id, Err(error)),
+                    // Registration makes a session reachable but grants no access.
+                    Ok(Request::Register(session)) => {
+                        if registration.session.is_some() && !registration.holds(&session) {
+                            // Approval covers the identity that the user saw.
+                            registration.disconnect();
+                            approved = false;
+                            pending = None;
+                        }
+                        let result = registration
+                            .register(session)
+                            .map(|session_id| {
+                                json!({"data": {
+                                    "session_id": session_id,
+                                    "approval": if approved { "approved" } else { "required" },
+                                }})
+                            })
+                            .map_err(|err| (-32000, err.to_string()));
+                        Step::Reply(id, result)
+                    }
+                    Ok(request) if approved => Step::Decide(id, request, Approval::Yes),
+                    Ok(request) => match &mut pending {
+                        Some(receiver) => {
+                            let approval = match receiver.try_recv() {
+                                Ok(decision) => decision,
+                                Err(mpsc::error::TryRecvError::Empty) => Approval::Deferred,
+                                Err(mpsc::error::TryRecvError::Disconnected) => Approval::No,
+                            };
+                            Step::Decide(id, request, approval)
+                        }
+                        None => {
+                            let (reply, receiver) = mpsc::unbounded_channel();
+                            approve(registration.session.clone(), reply).await;
+                            pending = Some(receiver);
+                            waiting = Some((id, request, Instant::now() + APPROVAL_WAIT));
+                            continue;
+                        }
+                    },
+                }
+            }
+            approval = next_decision(&mut pending), if deadline.is_some() => {
+                let (id, request, _) = waiting.take().expect("a read is waiting");
+                Step::Decide(id, request, approval)
+            }
+            () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                let (id, request, _) = waiting.take().expect("a read is waiting");
+                Step::Decide(id, request, Approval::Deferred)
+            }
+            Some(push) = pushes.recv() => {
+                if push.reply.is_closed() {
+                    // The sender gave up before the prompt left the queue.
+                    continue;
+                }
+                if !registration.holds(&push.session) {
+                    let _ = push.reply.send(Err(anyhow::anyhow!(
+                        "The agent session is no longer connected to Mitos"
+                    )));
+                    continue;
+                }
+                next_delivery += 1;
+                let frame = json!({
+                    "jsonrpc": "2.0", "id": next_delivery, "method": DELIVER_METHOD,
+                    "params": {"version": WIRE_VERSION, "arguments": {"prompt": push.prompt}},
+                });
+                timeout(FRAME_TIMEOUT, write_frame(stream.get_mut(), frame)).await??;
+                deliveries.insert(next_delivery, push.reply);
+                continue;
+            }
+            () = sleep(FRAME_TIMEOUT), if !may_idle => {
+                bail!("an unregistered connection must not idle");
+            }
         };
-        let id = request["id"].clone();
         let mut close = false;
-        let result = match parse_request(request) {
-            Err(error) => Err(error),
-            // Registration makes a session reachable but grants no access.
-            Ok(Request::Register(session)) => {
-                if registration
-                    .session
-                    .as_ref()
-                    .is_some_and(|current| current.address() != session.address())
-                {
-                    // Approval covers the identity that the user saw.
-                    registration.disconnect();
-                    approved = false;
-                    pending = None;
-                }
-                registration
-                    .register(session)
-                    .map(|session_id| {
-                        json!({"data": {
-                            "session_id": session_id,
-                            "approval": if approved { "approved" } else { "required" },
-                        }})
-                    })
-                    .map_err(|err| (-32000, err.to_string()))
+        let (id, result) = match step {
+            Step::Reply(id, result) => (id, result),
+            Step::Decide(id, request, Approval::Yes) => {
+                pending = None;
+                approved = true;
+                (id, read(request).await)
             }
-            Ok(request) => {
-                let approval = if approved {
-                    Approval::Yes
-                } else if let Some(receiver) = &mut pending {
-                    match receiver.try_recv() {
-                        Ok(decision) => decision,
-                        Err(mpsc::error::TryRecvError::Empty) => Approval::Deferred,
-                        Err(mpsc::error::TryRecvError::Disconnected) => Approval::No,
-                    }
-                } else {
-                    let (reply, mut receiver) = mpsc::unbounded_channel();
-                    approve(registration.session.clone(), reply).await;
-                    let decision = timeout(Duration::from_secs(40), receiver.recv())
-                        .await
-                        .unwrap_or(Some(Approval::Deferred))
-                        .unwrap_or(Approval::No);
-                    if decision == Approval::Deferred {
-                        pending = Some(receiver);
-                    }
-                    decision
-                };
-                match approval {
-                    Approval::Yes => {
-                        pending = None;
-                        approved = true;
-                        let data = match request {
-                            Request::Register(_) => unreachable!("handled before approval"),
-                            Request::Selection(uri) => sessions.read_attachment(&uri),
-                            Request::Query(query_request) => {
-                                match timeout(Duration::from_secs(2), query(query_request)).await {
-                                    Ok(result) => result,
-                                    Err(_) => {
-                                        Err(anyhow::anyhow!("editor context request timed out"))
-                                    }
-                                }
-                            }
-                        };
-                        data.map(|data| json!({"data": data}))
-                            .map_err(|err| (-32000, err.to_string()))
-                    }
-                    Approval::No => {
-                        close = true;
-                        Err((-32000, "editor access denied".into()))
-                    }
-                    Approval::Deferred => {
-                        Err((APPROVAL_PENDING, "editor approval is pending".into()))
-                    }
-                }
+            Step::Decide(id, _, Approval::No) => {
+                close = true;
+                (id, Err((-32000, "editor access denied".into())))
             }
+            Step::Decide(id, _, Approval::Deferred) => (
+                id,
+                Err((APPROVAL_PENDING, "editor approval is pending".into())),
+            ),
         };
         timeout(
-            Duration::from_secs(2),
+            FRAME_TIMEOUT,
             write_frame(stream.get_mut(), response(id, result)),
         )
         .await??;
@@ -579,6 +700,88 @@ mod tests {
         })
         .await??;
         assert!(sessions.connected().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prompts_reach_the_registered_connection_while_a_read_waits() -> Result<()> {
+        let (server, client) = tokio::io::duplex(4096);
+        let sessions = SessionRegistry::default();
+        let decision = RefCell::new(None::<mpsc::UnboundedSender<Approval>>);
+        let target = AgentSession {
+            session_id: "conversation".into(),
+            harness: Some("claude".into()),
+            label: None,
+        };
+        let early = sessions.deliver(&target, "early").await;
+        assert!(early.unwrap_err().to_string().contains("no Mitos MCP connection"));
+        let exercise = async {
+            let mut client = BufReader::new(client);
+            let request = |method, arguments| {
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method,
+                    "params": {"version": WIRE_VERSION, "arguments": arguments},
+                })
+            };
+            write_frame(
+                client.get_mut(),
+                request(
+                    "register",
+                    json!({"session_id": "conversation", "harness": "claude"}),
+                ),
+            )
+            .await?;
+            read_frame(&mut client).await?.context("missing response")?;
+            // This read waits for the user's decision.
+            write_frame(client.get_mut(), request("focus", json!({}))).await?;
+            let deliver = async {
+                sessions.deliver(&target, "hello").await?;
+                let refused = sessions.deliver(&target, "again").await;
+                assert_eq!(refused.unwrap_err().to_string(), "not now");
+                Ok::<_, anyhow::Error>(())
+            };
+            let adapter = async {
+                for (prompt, reply) in [
+                    ("hello", Ok(json!({}))),
+                    ("again", Err((-32000, "not now".to_owned()))),
+                ] {
+                    let push = read_frame(&mut client).await?.context("missing push")?;
+                    assert_eq!(push["method"], DELIVER_METHOD);
+                    assert_eq!(push["params"]["arguments"]["prompt"], prompt);
+                    write_frame(client.get_mut(), response(push["id"].clone(), reply)).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(deliver, adapter)?;
+            assert!(decision
+                .borrow_mut()
+                .take()
+                .unwrap()
+                .send(Approval::Yes)
+                .is_ok());
+            let reply = read_frame(&mut client).await?.context("missing response")?;
+            assert_eq!(reply["result"]["data"]["focused"], true);
+            Ok(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                serve(
+                    server,
+                    &sessions,
+                    || (),
+                    |_, reply| {
+                        assert!(decision.borrow_mut().replace(reply).is_none());
+                        std::future::ready(())
+                    },
+                    |_| async { Ok(json!({"focused": true})) },
+                ),
+                exercise,
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let closed = sessions.deliver(&target, "late").await;
+        assert!(closed.is_err());
         Ok(())
     }
 

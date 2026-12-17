@@ -36,6 +36,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 
 const CONTEXT_METHOD: &str = "context";
 const REGISTER_METHOD: &str = "register";
+/// The editor pushes a prompt to a registered adapter with this method.
+const DELIVER_METHOD: &str = "deliver";
 const APPROVAL_PENDING: i32 = -32001;
 const SELECTION_METHOD: &str = "selection_snapshot";
 const SELECTION_URI_PREFIX: &str = "mitos://selection/";

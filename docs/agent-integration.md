@@ -18,6 +18,8 @@ The socket lives in a private runtime directory and its ID comes from the worksp
 
 The socket speaks a versioned Mitos JSON-RPC, not MCP. MCP stays in `mitos mcp`, so changes to the MCP specification do not reach the editor. A version mismatch between a new client and an old editor fails with a clear error.
 
+The adapter sends one request at a time and waits for the reply. The editor can also send a `deliver` request to a registered adapter, at any time, with a prompt for the agent. The adapter replies to each `deliver` request. While the editor waits for an approval decision, it still sends `deliver` requests and reads their replies.
+
 ## Decision 3: `mitos mcp` is a stdio server for each agent session
 
 Each agent session starts its own `mitos mcp` over stdio, which every agent supports. A shared server needs supervision, a network transport and shared state. `mitos mcp` remembers the chosen editor and the identity of one agent session. It forwards opaque buffer handles for generation checks at the editor. If no editor runs, `mitos mcp` still starts. Agents mark a server that fails at startup as broken. Several agents thus run side by side without shared state.
@@ -42,7 +44,7 @@ One change is planned. The editor will correct a stale Claude Code session ID af
 
 The picker also discovers live threads from the local Codex App Server daemon, including threads with no turns. Threads matching the editor's working directory appear first. A discovered thread can be selected before it has an MCP connection. Plain prompts can be sent to a selected thread immediately. Reading a shared selection requires an approved MCP connection.
 
-The picker also lists running interactive Claude Code sessions from `claude agents --json`. If your Claude Code configuration turns off the agent view, the list still works. Mitos passes `--settings '{"disableAgentView":false}'` for this query only. The picker does not show background sessions. Claude Code names most sessions automatically, so a session name ranks like a Codex prompt preview. Mitos cannot deliver a prompt to a Claude Code session yet. A discovered Claude Code session becomes the default destination only after it has a live MCP connection. You can still select one explicitly. The connected column marks each session with a live MCP connection, for Codex and for Claude Code.
+The picker also lists running interactive Claude Code sessions from `claude agents --json`. If your Claude Code configuration turns off the agent view, the list still works. Mitos passes `--settings '{"disableAgentView":false}'` for this query only. The picker does not show background sessions. Claude Code names most sessions automatically, so a session name ranks like a Codex prompt preview. Mitos delivers a prompt to a Claude Code session through its MCP connection. Thus a discovered Claude Code session becomes the default destination only after it has a live MCP connection. You can still select one explicitly. The connected column marks each session with a live MCP connection, for Codex and for Claude Code.
 
 ## Decision 4: The editor choice is explicit or unique
 
@@ -60,7 +62,7 @@ When Mitos starts an agent itself, it sets `MITOS_INSTANCE` only if it owns the 
 
 ## Decision 5: `@` resource references first, not `/ide`
 
-MCP is pull-only. Agents can call the read-only tools `focus`, `buffers`, `read_buffer`, and `diagnostics` when a task depends on live editor state. The `mitos://editor/context` resource shares the `focus` query and can be referenced with `@` in clients that support resource mentions. Server instructions tell agents when to call the tools and to notify the user if Mitos is waiting for approval.
+Agents pull editor state through MCP. The one push is a prompt for a Claude Code channel, which the section "Send a prompt to an agent" describes. Agents can call the read-only tools `focus`, `buffers`, `read_buffer`, and `diagnostics` when a task depends on live editor state. The `mitos://editor/context` resource shares the `focus` query and can be referenced with `@` in clients that support resource mentions. Server instructions tell agents when to call the tools and to notify the user if Mitos is waiting for approval.
 
 A `UserPromptSubmit` hook that runs `mitos ctl context` is a later, optional addition. It sends context on every prompt, costs tokens, and you do not choose the content.
 
@@ -78,7 +80,7 @@ To prepare, registry entries have schemas that exist at runtime, and handlers ca
 
 ## Decision 8: Approve agent sessions at the editor socket
 
-Socket access is opt-in through user or trusted workspace configuration. Every request that reads or writes editor state needs an approved connection. Today these requests are the tools `focus`, `buffers`, `read_buffer` and `diagnostics`, and reads of `mitos://editor/context` and `mitos://selection/<id>`. Registration needs no approval. The first request on a connection that reads editor state opens the approval prompt. The first version grants read access. Later, write access requires a separate grant under the same rules.
+Socket access is opt-in through user or trusted workspace configuration. Every request that reads or writes editor state needs an approved connection. Today these requests are the tools `focus`, `buffers`, `read_buffer` and `diagnostics`, and reads of `mitos://editor/context` and `mitos://selection/<id>`. Registration needs no approval. Prompt delivery to a Claude Code channel needs no approval either, because it reads no editor state. The first request on a connection that reads editor state opens the approval prompt. The first version grants read access. Later, write access requires a separate grant under the same rules.
 
 Approval belongs to one socket connection and to the identity that the connection registered. These events end approval, and the next request asks again:
 
@@ -131,7 +133,17 @@ enabled = true
 
 Mitos connects to the shared [Codex App Server](https://developers.openai.com/codex/app-server/) over its local Unix socket. It discovers loaded threads that accept direct input and uses the experimental `thread/queue/add` method to queue the prompt on the chosen thread. The server must support this method. Mitos checks the acknowledgement before reporting success.
 
-Claude Code delivery will use a channel in `mitos mcp`. Until then, `:agent-send` reports that Mitos cannot deliver prompts to Claude Code.
+Mitos delivers a prompt to Claude Code through a channel (an MCP server that pushes messages into a running session). Claude Code channels are a research preview. The adapter declares the `claude/channel` capability only to Claude Code. To receive prompts, start Claude Code with this flag:
+
+```sh
+claude --dangerously-load-development-channels server:mitos
+```
+
+The name after `server:` must match the name of the Mitos server in your Claude Code MCP configuration. Without the flag, Claude Code does not register the channel. The adapter cannot detect this, so Mitos still reports success. On Team and Enterprise plans, an administrator must also set `channelsEnabled`. Claude Code ignores channels in `-p` mode.
+
+When you send, the editor passes the prompt to the open adapter connection of the target session. The adapter writes a `notifications/claude/channel` message to Claude Code and acknowledges the prompt. Claude Code shows the prompt as a `<channel>` event, and the server instructions tell Claude to treat it as a message from you. Mitos reports success after the acknowledgement. If the session has no connection, or the adapter does not acknowledge the prompt within 10 seconds, `:agent-send` reports an error and keeps the draft.
+
+Mitos sends the prompt to whichever connection registered the session ID. The editor accepts the ID as the adapter reports it, so another local process can claim an ID that no open connection holds. That process then receives the prompt and any selection URI in it. It cannot read the selection without your approval. The planned process check after `/clear` can also close this gap.
 
 Run `:agent-send` to open the composer. An explicit choice in `:agent-select` takes priority. Otherwise, Mitos prefers sessions in the editor's exact working directory and then sessions with a Codex thread name. A prompt preview can appear in the picker without counting as a label. Mitos uses the first session in this order unless it and another labeled session share a directory. In that case, choose one with `:agent-select`. Its Active column follows the same rules. Use Enter for a new line, Ctrl+Enter to send, and Esc to cancel.
 

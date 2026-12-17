@@ -3,7 +3,7 @@ use std::{fs, io::ErrorKind, path::Path};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
-use crate::AgentSession;
+use crate::{AgentSession, SessionRegistry};
 
 /// Agent integration settings. Each supported harness has a built-in
 /// delivery path, so the only setting is whether the integration is on.
@@ -17,6 +17,9 @@ pub enum Sender {
     /// Codex queues the prompt through its App Server.
     #[cfg(feature = "codex")]
     Codex,
+    /// The session's Mitos MCP connection passes the prompt to a Claude Code
+    /// channel.
+    Channel(SessionRegistry),
 }
 
 impl Config {
@@ -46,14 +49,14 @@ impl Config {
         self.enabled.unwrap_or_default()
     }
 
-    pub fn sender(self, session: &AgentSession) -> Result<Sender> {
+    pub fn sender(self, session: &AgentSession, registry: &SessionRegistry) -> Result<Sender> {
         ensure!(self.enabled(), "Agent integration is disabled");
         match session.harness.as_deref() {
             #[cfg(feature = "codex")]
             Some("codex") => Ok(Sender::Codex),
             #[cfg(not(feature = "codex"))]
             Some("codex") => bail!("Codex support is disabled in this build"),
-            Some("claude") => bail!("Mitos cannot deliver prompts to Claude Code yet"),
+            Some("claude") => Ok(Sender::Channel(registry.clone())),
             Some(harness) => bail!("Mitos does not support the {harness} harness"),
             None => bail!("The agent session did not register a harness"),
         }
@@ -62,14 +65,10 @@ impl Config {
 
 impl Sender {
     pub async fn send(&self, session: &AgentSession, prompt: &str) -> Result<()> {
-        #[cfg(feature = "codex")]
         match self {
+            #[cfg(feature = "codex")]
             Self::Codex => crate::codex::queue(&session.session_id, prompt).await,
-        }
-        #[cfg(not(feature = "codex"))]
-        {
-            let _ = (session, prompt);
-            match *self {}
+            Self::Channel(registry) => registry.deliver(session, prompt).await,
         }
     }
 }
@@ -89,18 +88,35 @@ mod tests {
     #[cfg(feature = "codex")]
     #[test]
     fn codex_uses_the_app_server() -> Result<()> {
+        let registry = SessionRegistry::default();
         let config: Config = toml::from_str("enabled = true")?;
-        assert!(matches!(config.sender(&session("codex"))?, Sender::Codex));
-        assert!(Config::default().sender(&session("codex")).is_err());
+        assert!(matches!(
+            config.sender(&session("codex"), &registry)?,
+            Sender::Codex
+        ));
+        assert!(Config::default()
+            .sender(&session("codex"), &registry)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_code_uses_a_channel() -> Result<()> {
+        let registry = SessionRegistry::default();
+        let config: Config = toml::from_str("enabled = true")?;
+        assert!(matches!(
+            config.sender(&session("claude"), &registry)?,
+            Sender::Channel(_)
+        ));
         Ok(())
     }
 
     #[test]
     fn other_harnesses_and_sender_settings_are_rejected() -> Result<()> {
-        for harness in ["claude", "other"] {
-            let config: Config = toml::from_str("enabled = true")?;
-            assert!(config.sender(&session(harness)).is_err());
-        }
+        let config: Config = toml::from_str("enabled = true")?;
+        assert!(config
+            .sender(&session("other"), &SessionRegistry::default())
+            .is_err());
         assert!(
             toml::from_str::<Config>("enabled = true\n[codex.send]\ncommand = 'codex'").is_err()
         );

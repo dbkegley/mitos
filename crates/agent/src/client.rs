@@ -357,11 +357,16 @@ impl Harness {
     }
 
     fn registration(self, session_id: &str) -> Value {
-        let harness = match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-        };
-        json!({"session_id": session_id, "harness": harness})
+        match self {
+            // Claude Code keeps this adapter across `/clear` and `/resume`.
+            // Its process ID lets discovery find the current session.
+            Self::Claude => json!({
+                "session_id": session_id,
+                "harness": "claude",
+                "pid": std::os::unix::process::parent_id(),
+            }),
+            Self::Codex => json!({"session_id": session_id, "harness": "codex"}),
+        }
     }
 }
 
@@ -757,7 +762,11 @@ mod tests {
             let register = editor_request(&mut first_editor, REGISTER_METHOD).await?;
             assert_eq!(
                 register["params"]["arguments"],
-                json!({"session_id": "conversation", "harness": "claude"})
+                json!({
+                    "session_id": "conversation",
+                    "harness": "claude",
+                    "pid": std::os::unix::process::parent_id(),
+                })
             );
             editor_reply(
                 &mut first_editor,

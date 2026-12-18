@@ -40,7 +40,7 @@ The approval prompt shows the harness and session ID that the connection registe
 
 Use `:agent-select` to see registered sessions and their harnesses in a compact picker. An asterisk in the Active column marks the destination `:agent-send` will use. Labels come from Codex thread names and Claude Code session names. The session ID and harness identify the destination for `:agent-send`. Editor reads work without registration.
 
-One change is planned. The editor will correct a stale Claude Code session ID after `/clear`. It will match the parent process of the adapter to the `pid` field from `claude agents --json`.
+Claude Code keeps its adapter across `/clear` and `/resume`, but the session ID changes. The adapter therefore also registers its parent process ID, which is the Claude Code process. Each time discovery runs, Mitos compares that process ID with the `pid` field from `claude agents --json`. If the session IDs differ, Mitos replaces the registered ID with the discovered one and keeps the connection open. An explicit choice in `:agent-select` follows the corrected session. Discovery runs when you open `:agent-select` or `:agent-send`, so until then the picker and the approval prompt show the old ID.
 
 The picker also discovers live threads from the local Codex App Server daemon, including threads with no turns. Threads matching the editor's working directory appear first. A discovered thread can be selected before it has an MCP connection. Plain prompts can be sent to a selected thread immediately. Reading a shared selection requires an approved MCP connection.
 
@@ -82,11 +82,11 @@ To prepare, registry entries have schemas that exist at runtime, and handlers ca
 
 Socket access is opt-in through user or trusted workspace configuration. Every request that reads or writes editor state needs an approved connection. Today these requests are the tools `focus`, `buffers`, `read_buffer` and `diagnostics`, and reads of `mitos://editor/context` and `mitos://selection/<id>`. Registration needs no approval. Prompt delivery to a Claude Code channel needs no approval either, because it reads no editor state. The first request on a connection that reads editor state opens the approval prompt. The first version grants read access. Later, write access requires a separate grant under the same rules.
 
-Approval belongs to one socket connection and to the identity that the connection registered. These events end approval, and the next request asks again:
+Approval belongs to one socket connection. It lasts as long as that connection, in both harnesses. Claude Code keeps its adapter across `/clear` and `/resume`, so approval survives them. Codex starts a new adapter for each thread, so `/new`, `/clear` and a switch to another thread ask again. These events end approval, and the next request asks again:
 
 - The connection closes. The adapter process exits, Mitos exits, or the workspace root changes. A trust decision or `:config-reload` refreshes the listener. You turn off the integration.
 - The adapter drops the connection because a request timed out or the editor sent an invalid reply.
-- The connection registers a different session ID or harness. After `/clear`, the planned correction of a Claude Code session ID also ends approval but keeps the connection open. Approval thus lasts for one conversation in Claude Code and in Codex.
+- The adapter registers a different session ID or harness on the same connection. Neither harness does this today. When discovery corrects a session ID, approval does not change.
 - You choose No. The editor then closes the connection.
 
 The automatic reconnect after a Mitos restart is a new connection, so it needs fresh approval. Mitos has no command that revokes approval on an open connection. Workspace trust governs repository-controlled configuration and execution. It applies when repository-local settings can influence how Mitos launches a hosted agent. Socket access uses its own approval regardless of workspace trust.
@@ -143,7 +143,7 @@ The name after `server:` must match the name of the Mitos server in your Claude 
 
 When you send, the editor passes the prompt to the open adapter connection of the target session. The adapter writes a `notifications/claude/channel` message to Claude Code and acknowledges the prompt. Claude Code shows the prompt as a `<channel>` event, and the server instructions tell Claude to treat it as a message from you. Mitos reports success after the acknowledgement. If the session has no connection, or the adapter does not acknowledge the prompt within 10 seconds, `:agent-send` reports an error and keeps the draft.
 
-Mitos sends the prompt to whichever connection registered the session ID. The editor accepts the ID as the adapter reports it, so another local process can claim an ID that no open connection holds. That process then receives the prompt and any selection URI in it. It cannot read the selection without your approval. The planned process check after `/clear` can also close this gap.
+Mitos sends the prompt to whichever connection registered the session ID. The editor accepts the ID as the adapter reports it, so another local process can claim an ID that no open connection holds. That process then receives the prompt and any selection URI in it. It cannot read the selection without your approval.
 
 Run `:agent-send` to open the composer. An explicit choice in `:agent-select` takes priority. Otherwise, Mitos prefers sessions in the editor's exact working directory and then sessions with a Codex thread name. A prompt preview can appear in the picker without counting as a label. Mitos uses the first session in this order unless it and another labeled session share a directory. In that case, choose one with `:agent-select`. Its Active column follows the same rules. Use Enter for a new line, Ctrl+Enter to send, and Esc to cancel.
 

@@ -16,7 +16,7 @@ pub struct Session {
     pub cwd: PathBuf,
     pub name: Option<String>,
     pub status: Option<String>,
-    pid: Option<u32>,
+    pub(crate) pid: Option<u32>,
     kind: Option<String>,
 }
 

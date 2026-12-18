@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
 use crate::AgentSession;
@@ -125,7 +125,17 @@ impl Tool {
 const MAX_SESSION_ID_LEN: usize = 256;
 
 /// Parses the identity that an adapter registers on the editor socket.
-pub(crate) fn parse_registration(arguments: Value) -> Result<Request> {
+pub(crate) fn parse_registration(mut arguments: Value) -> Result<Request> {
+    // The process ID of the agent lets discovery find a renamed session.
+    let pid = match arguments.as_object_mut().and_then(|args| args.remove("pid")) {
+        None | Some(Value::Null) => None,
+        Some(pid) => Some(
+            pid.as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid > 1)
+                .context("expected a process ID")?,
+        ),
+    };
     let session: AgentSession = serde_json::from_value(arguments)?;
     for value in std::iter::once(&session.session_id)
         .chain(session.harness.iter())
@@ -138,13 +148,13 @@ pub(crate) fn parse_registration(arguments: Value) -> Result<Request> {
             "expected a nonblank session field of at most {MAX_SESSION_ID_LEN} characters without control characters"
         );
     }
-    Ok(Request::Register(session))
+    Ok(Request::Register(session, pid))
 }
 
 pub(crate) enum Request {
     Selection(String),
     Query(Query),
-    Register(AgentSession),
+    Register(AgentSession, Option<u32>),
 }
 
 #[derive(Deserialize)]

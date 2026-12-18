@@ -46,6 +46,7 @@ pub(crate) fn send_to_agent(cx: &mut Context, _: command_line::Args) -> Result<(
             {
                 return CallbackOutcome::None;
             }
+            cx.jobs.agent.reconcile(&discovery);
             let registry = cx.jobs.agent.registry.clone();
             let Some(target) =
                 discovery.target(registry.connected(), cx.jobs.agent.target.as_ref())

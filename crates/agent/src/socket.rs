@@ -128,6 +128,8 @@ impl Drop for Attachment {
 #[derive(Default)]
 struct Registry {
     closed: bool,
+    /// The last connection number that the listener gave out.
+    connections: u64,
     sessions: Vec<Connected>,
     /// Selection snapshots by URI. The random URI is the access key.
     snapshots: HashMap<String, Value>,
@@ -157,6 +159,36 @@ impl SessionRegistry {
             .sessions
             .iter()
             .any(|entry| entry.session.address() == target.address())
+    }
+
+    /// Gives a registered session the ID that discovery reports for its
+    /// agent process. Claude Code keeps its adapter across `/clear` and
+    /// `/resume`, so its registered ID can be stale. Approval belongs to the
+    /// connection and does not change. Returns the session before the change.
+    pub(crate) fn correct(&self, pid: u32, discovered: &AgentSession) -> Option<AgentSession> {
+        let mut registry = self.inner.lock().unwrap();
+        if (registry.sessions.iter()).any(|entry| entry.session.address() == discovered.address()) {
+            return None;
+        }
+        let entry = registry.sessions.iter_mut().find(|entry| {
+            entry.pid == Some(pid) && entry.session.harness == discovered.harness
+        })?;
+        let previous = entry.session.clone();
+        entry.session.session_id.clone_from(&discovered.session_id);
+        Some(previous)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_for_test(&self, session: AgentSession, pid: Option<u32>) {
+        let mut registry = self.inner.lock().unwrap();
+        registry.connections += 1;
+        let connection = registry.connections;
+        registry.sessions.push(Connected {
+            connection,
+            session,
+            pid,
+            outbox: mpsc::channel(1).0,
+        });
     }
 
     /// Passes a prompt to the adapter connection that the target session
@@ -328,62 +360,91 @@ struct Push {
 
 /// A registered session and the queue of prompts for its connection.
 struct Connected {
+    connection: u64,
     session: AgentSession,
+    /// The agent process, as the adapter reports it.
+    pid: Option<u32>,
     outbox: mpsc::Sender<Push>,
 }
 
+/// The registry entry of one connection. Discovery can correct the
+/// session ID in the entry, so the entry is the only copy of it.
 struct Registration<'a> {
     sessions: &'a SessionRegistry,
     changed: &'a (dyn Fn() + Sync),
     outbox: mpsc::Sender<Push>,
-    session: Option<AgentSession>,
+    connection: u64,
 }
 
-impl Registration<'_> {
-    fn register(&mut self, session: AgentSession) -> Result<String> {
+impl<'a> Registration<'a> {
+    fn new(
+        sessions: &'a SessionRegistry,
+        changed: &'a (dyn Fn() + Sync),
+        outbox: mpsc::Sender<Push>,
+    ) -> Self {
+        let connection = {
+            let mut registry = sessions.inner.lock().unwrap();
+            registry.connections += 1;
+            registry.connections
+        };
+        Self {
+            sessions,
+            changed,
+            outbox,
+            connection,
+        }
+    }
+
+    fn session(&self) -> Option<AgentSession> {
+        (self.sessions.inner.lock().unwrap().sessions.iter())
+            .find(|entry| entry.connection == self.connection)
+            .map(|entry| entry.session.clone())
+    }
+
+    fn holds(&self, session: &AgentSession) -> bool {
+        self.session()
+            .is_some_and(|current| current.address() == session.address())
+    }
+
+    fn register(&mut self, session: AgentSession, pid: Option<u32>) -> Result<String> {
         let mut registry = self.sessions.inner.lock().unwrap();
         ensure!(!registry.closed, "editor disconnected");
         let sessions = &mut registry.sessions;
-        let existing = sessions
-            .iter_mut()
-            .find(|entry| entry.session.address() == session.address());
-        if let Some(existing) = existing {
-            ensure!(
-                self.session
-                    .as_ref()
-                    .is_some_and(|current| current.address() == session.address()),
-                "session ID is already registered on another connection"
-            );
-            existing.session = session.clone();
-        } else {
-            sessions.push(Connected {
-                session: session.clone(),
-                outbox: self.outbox.clone(),
-            });
-        }
+        ensure!(
+            !sessions.iter().any(|entry| entry.connection != self.connection
+                && entry.session.address() == session.address()),
+            "session ID is already registered on another connection"
+        );
         let session_id = session.session_id.clone();
-        self.session = Some(session);
+        match sessions
+            .iter_mut()
+            .find(|entry| entry.connection == self.connection)
+        {
+            Some(entry) => {
+                entry.session = session;
+                entry.pid = pid;
+            }
+            None => sessions.push(Connected {
+                connection: self.connection,
+                session,
+                pid,
+                outbox: self.outbox.clone(),
+            }),
+        }
         drop(registry);
         (self.changed)();
         Ok(session_id)
     }
 
     fn disconnect(&mut self) {
-        if let Some(session) = self.session.take() {
-            self.sessions
-                .inner
-                .lock()
-                .unwrap()
-                .sessions
-                .retain(|entry| entry.session.address() != session.address());
+        let mut registry = self.sessions.inner.lock().unwrap();
+        let before = registry.sessions.len();
+        (registry.sessions).retain(|entry| entry.connection != self.connection);
+        let removed = registry.sessions.len() != before;
+        drop(registry);
+        if removed {
             (self.changed)();
         }
-    }
-
-    fn holds(&self, session: &AgentSession) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|current| current.address() == session.address())
     }
 }
 
@@ -430,7 +491,7 @@ where
     let query = &query;
     let read = |request: Request| async move {
         let data = match request {
-            Request::Register(_) => unreachable!("registration needs no approval"),
+            Request::Register(..) => unreachable!("registration needs no approval"),
             Request::Selection(uri) => sessions.read_attachment(&uri),
             Request::Query(request) => timeout(FRAME_TIMEOUT, query(request))
                 .await
@@ -447,16 +508,11 @@ where
     let mut waiting = None::<(Value, Request, Instant)>;
     let mut deliveries = HashMap::<u64, oneshot::Sender<Result<()>>>::new();
     let mut next_delivery = 0;
-    let mut registration = Registration {
-        sessions,
-        changed: &changed,
-        outbox,
-        session: None,
-    };
+    let mut registration = Registration::new(sessions, &changed, outbox);
     loop {
         // Registered or approved clients may wait between requests. Once a
         // frame starts, require the rest of it to arrive promptly.
-        let may_idle = approved || pending.is_some() || registration.session.is_some();
+        let may_idle = approved || pending.is_some() || registration.session().is_some();
         let deadline = waiting.as_ref().map(|(_, _, deadline)| *deadline);
         // Each branch writes whole frames, so replies and pushes never
         // interleave on the socket.
@@ -483,15 +539,15 @@ where
                 match parse_request(frame) {
                     Err(error) => Step::Reply(id, Err(error)),
                     // Registration makes a session reachable but grants no access.
-                    Ok(Request::Register(session)) => {
-                        if registration.session.is_some() && !registration.holds(&session) {
+                    Ok(Request::Register(session, pid)) => {
+                        if registration.session().is_some() && !registration.holds(&session) {
                             // Approval covers the identity that the user saw.
                             registration.disconnect();
                             approved = false;
                             pending = None;
                         }
                         let result = registration
-                            .register(session)
+                            .register(session, pid)
                             .map(|session_id| {
                                 json!({"data": {
                                     "session_id": session_id,
@@ -513,7 +569,7 @@ where
                         }
                         None => {
                             let (reply, receiver) = mpsc::unbounded_channel();
-                            approve(registration.session.clone(), reply).await;
+                            approve(registration.session(), reply).await;
                             pending = Some(receiver);
                             waiting = Some((id, request, Instant::now() + APPROVAL_WAIT));
                             continue;
@@ -782,6 +838,78 @@ mod tests {
         .await??;
         let closed = sessions.deliver(&target, "late").await;
         assert!(closed.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_corrected_session_keeps_its_connection_and_approval() -> Result<()> {
+        let (server, client) = tokio::io::duplex(4096);
+        let sessions = SessionRegistry::default();
+        let approvals = Cell::new(0);
+        let claude = |id: &str| AgentSession {
+            session_id: id.into(),
+            harness: Some("claude".into()),
+            label: None,
+        };
+        let exercise = async {
+            let mut client = BufReader::new(client);
+            let mut call = async |method: &str, arguments: Value| {
+                write_frame(
+                    client.get_mut(),
+                    json!({
+                        "jsonrpc": "2.0", "id": 1, "method": method,
+                        "params": {"version": WIRE_VERSION, "arguments": arguments},
+                    }),
+                )
+                .await?;
+                read_frame(&mut client).await?.context("missing response")
+            };
+            let bad = call(
+                "register",
+                json!({"session_id": "before", "harness": "claude", "pid": "x"}),
+            )
+            .await?;
+            assert!(bad["error"]["message"].as_str().unwrap().contains("process ID"));
+            call(
+                "register",
+                json!({"session_id": "before", "harness": "claude", "pid": 42}),
+            )
+            .await?;
+            assert!(call("focus", json!({})).await?["result"].is_object());
+            assert_eq!(sessions.correct(42, &claude("after")), Some(claude("before")));
+            assert_eq!(sessions.connected(), [claude("after")]);
+            // Approval belongs to the connection, so the read needs no prompt.
+            assert!(call("focus", json!({})).await?["result"].is_object());
+            assert_eq!(approvals.get(), 1);
+            let after = claude("after");
+            let deliver = sessions.deliver(&after, "hello");
+            let adapter = async {
+                let push = read_frame(&mut client).await?.context("missing push")?;
+                assert_eq!(push["params"]["arguments"]["prompt"], "hello");
+                write_frame(client.get_mut(), response(push["id"].clone(), Ok(json!({})))).await
+            };
+            tokio::try_join!(deliver, adapter)?;
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                serve(
+                    server,
+                    &sessions,
+                    || (),
+                    |_, reply| {
+                        approvals.set(approvals.get() + 1);
+                        reply.send(Approval::Yes).ok();
+                        std::future::ready(())
+                    },
+                    |_| async { Ok(json!({"focused": true})) },
+                ),
+                exercise,
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(sessions.connected().is_empty());
         Ok(())
     }
 

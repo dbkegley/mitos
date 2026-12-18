@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::AgentSession;
+use crate::{AgentSession, SessionRegistry};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
@@ -15,6 +15,8 @@ pub struct Candidate {
     pub connected: bool,
     same_cwd: bool,
     has_label: bool,
+    /// The agent process, when discovery reports it.
+    pid: Option<u32>,
 }
 
 impl Candidate {
@@ -37,6 +39,7 @@ struct Found {
     name: Option<String>,
     preview: Option<String>,
     status: String,
+    pid: Option<u32>,
 }
 
 impl Found {
@@ -56,6 +59,7 @@ impl Found {
             cwd: Some(directory),
             status: Some(self.status),
             connected: false,
+            pid: self.pid,
         }
     }
 }
@@ -75,6 +79,7 @@ async fn codex(cwd: &Path) -> Result<Vec<Candidate>> {
                 name: thread.name,
                 preview: Some(thread.preview),
                 status: thread.status.kind,
+                pid: None,
             }
             .candidate(cwd)
         })
@@ -103,6 +108,7 @@ async fn claude(cwd: &Path) -> Result<Vec<Candidate>> {
                     name: None,
                     preview: session.name,
                     status: session.status.unwrap_or_default(),
+                    pid: session.pid,
                 }
                 .candidate(cwd),
             )
@@ -132,6 +138,21 @@ impl Discovery {
             discovery.error = Some(anyhow::anyhow!(errors.join("; ")));
         }
         discovery
+    }
+
+    /// Corrects registrations whose agent process now runs a different
+    /// session, as after `/clear` or `/resume` in Claude Code. Returns each
+    /// session before and after its correction.
+    pub fn reconcile(&self, registry: &SessionRegistry) -> Vec<(AgentSession, AgentSession)> {
+        self.candidates
+            .iter()
+            .filter_map(|row| {
+                let previous = registry.correct(row.pid?, &row.session)?;
+                let mut corrected = previous.clone();
+                corrected.session_id.clone_from(&row.session.session_id);
+                Some((previous, corrected))
+            })
+            .collect()
     }
 
     pub fn target(
@@ -168,6 +189,7 @@ impl Discovery {
                     same_cwd: false,
                     current: false,
                     connected: true,
+                    pid: None,
                 });
             }
         }
@@ -184,6 +206,7 @@ impl Discovery {
                 has_label: selected.label.is_some(),
                 current: false,
                 connected: false,
+                pid: None,
             });
         }
         rows.sort_by(|a, b| {
@@ -230,7 +253,42 @@ mod tests {
             same_cwd,
             has_label: false,
             connected: false,
+            pid: None,
         }
+    }
+
+    #[test]
+    fn discovery_corrects_a_renamed_claude_session_in_place() {
+        let registry = SessionRegistry::default();
+        let claude = |id: &str| AgentSession {
+            session_id: id.into(),
+            harness: Some("claude".into()),
+            label: None,
+        };
+        registry.register_for_test(claude("before"), Some(42));
+        registry.register_for_test(claude("other"), Some(7));
+        let mut renamed = row("after", true);
+        renamed.session = claude("after");
+        renamed.pid = Some(42);
+        // A Codex row with the same ID as another process changes nothing.
+        let mut unrelated = row("other", true);
+        unrelated.pid = Some(42);
+        let discovery = Discovery {
+            candidates: vec![renamed, unrelated],
+            error: None,
+        };
+        assert_eq!(
+            discovery.reconcile(&registry),
+            [(claude("before"), claude("after"))]
+        );
+        assert_eq!(registry.connected(), [claude("after"), claude("other")]);
+        assert!(discovery.reconcile(&registry).is_empty());
+        let (rows, _) = discovery.resolve(registry.connected(), None);
+        let after: Vec<_> = (rows.iter())
+            .filter(|row| row.session.session_id == "after")
+            .collect();
+        assert_eq!(after.len(), 1);
+        assert!(after[0].connected && after[0].discovered());
     }
 
     // Codex rows can receive prompts only in builds with Codex support.

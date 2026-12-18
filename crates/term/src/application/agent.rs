@@ -41,6 +41,20 @@ struct PendingApproval {
     reply: UnboundedSender<Approval>,
 }
 
+impl AgentState {
+    /// Applies the session IDs that discovery found for registered agent
+    /// processes. An explicit destination follows its session.
+    fn reconcile(&mut self, discovery: &Discovery) {
+        for (previous, corrected) in discovery.reconcile(&self.registry) {
+            if self.target.as_ref().is_some_and(|target| {
+                target.harness == previous.harness && target.session_id == previous.session_id
+            }) {
+                self.target = Some(corrected);
+            }
+        }
+    }
+}
+
 fn load_config(editor: &view::Editor) -> Result<agent::Config> {
     let workspace = editor.workspace();
     let trust = &editor.workspace_trust;
@@ -142,6 +156,7 @@ pub(crate) fn select_agent(cx: &mut Context, _: command_line::Args) -> Result<()
             {
                 return CallbackOutcome::None;
             }
+            cx.jobs.agent.reconcile(&discovery);
             let registry = cx.jobs.agent.registry.clone();
             let sessions = registry.connected();
             let selected = cx.jobs.agent.target.clone();

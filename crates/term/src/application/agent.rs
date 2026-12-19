@@ -2,7 +2,7 @@ use agent::{AgentSession, Approval, Candidate as AgentRow, Discovery, SessionReg
 use anyhow::Result;
 use std::{
     collections::{HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tui::buffer::Buffer;
@@ -143,7 +143,19 @@ impl<B: tui::backend::Backend + tui::backend::BackendExt> App<B> {
     }
 }
 
-pub(crate) fn select_agent(cx: &mut Context, _: command_line::Args) -> Result<()> {
+/// Keeps the sessions inside the working directory, and the current
+/// destination wherever it runs. Returns the index of the current row.
+fn visible_rows(rows: Vec<AgentRow>, cwd: &Path, all: bool) -> (Vec<AgentRow>, Option<usize>) {
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| all || row.current || row.cwd.as_deref().is_some_and(|dir| dir.starts_with(cwd)))
+        .collect();
+    let current = rows.iter().position(|row| row.current);
+    (rows, current)
+}
+
+pub(crate) fn select_agent(cx: &mut Context, args: command_line::Args) -> Result<()> {
+    let all = args.has_flag("all");
     let workspace = cx.editor.workspace().root().to_path_buf();
     let cwd = stdx::env::current_working_dir();
     let epoch = cx.jobs.agent.epoch;
@@ -160,11 +172,18 @@ pub(crate) fn select_agent(cx: &mut Context, _: command_line::Args) -> Result<()
             let registry = cx.jobs.agent.registry.clone();
             let sessions = registry.connected();
             let selected = cx.jobs.agent.target.clone();
-            let (rows, current) = discovery.resolve(sessions.clone(), selected.as_ref());
+            let inside = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+            let (every, _) = discovery.resolve(sessions.clone(), selected.as_ref());
+            let hidden = !every.is_empty();
+            let (rows, current) = visible_rows(every, &inside, all);
             if rows.is_empty() {
                 if let Some(error) = discovery.error {
                     cx.editor
                         .set_status(format!("No connected agents. {error:#}"));
+                } else if hidden {
+                    cx.editor.set_status(
+                        "No agent sessions in this directory. Run :agent-select --all to list every session",
+                    );
                 } else {
                     cx.editor.set_status("No available agent sessions");
                 }
@@ -178,19 +197,21 @@ pub(crate) fn select_agent(cx: &mut Context, _: command_line::Args) -> Result<()
             let picker = crate::ui::Picker::new(
                 cx.editor.redraw().clone(),
                 [
-                    crate::ui::PickerColumn::new("active", |row: &AgentRow, _| {
-                        if row.current { "*" } else { "" }.into()
+                    // Like the buffer picker: `+` marks a live MCP connection
+                    // and `*` the current destination.
+                    crate::ui::PickerColumn::new("flags", |row: &AgentRow, _| {
+                        let mut flags = String::new();
+                        if row.connected {
+                            flags.push('+');
+                        }
+                        if row.current {
+                            flags.push('*');
+                        }
+                        flags.into()
                     })
                     .without_filtering(),
                     crate::ui::PickerColumn::new("harness", |row: &AgentRow, _| {
                         row.session.harness.as_deref().unwrap_or("Unknown").into()
-                    }),
-                    crate::ui::PickerColumn::new("connected", |row: &AgentRow, _| {
-                        if row.connected { "yes" } else { "" }.into()
-                    })
-                    .without_filtering(),
-                    crate::ui::PickerColumn::new("label", |row: &AgentRow, _| {
-                        row.session.label.as_deref().unwrap_or("").into()
                     }),
                     crate::ui::PickerColumn::new("directory", |row: &AgentRow, _| {
                         let path = row
@@ -200,8 +221,8 @@ pub(crate) fn select_agent(cx: &mut Context, _: command_line::Args) -> Result<()
                             .unwrap_or_default();
                         tui::table::Cell::from(path).with_trailing_graphemes(16)
                     }),
-                    crate::ui::PickerColumn::new("session", |row: &AgentRow, _| {
-                        row.session.session_id.as_str().into()
+                    crate::ui::PickerColumn::new("label", |row: &AgentRow, _| {
+                        row.session.label.as_deref().unwrap_or("").into()
                     }),
                 ],
                 3,
@@ -231,7 +252,7 @@ pub(crate) fn select_agent(cx: &mut Context, _: command_line::Args) -> Result<()
                 }
                 previous.clone_from(&sessions);
                 let (rows, _) = discovery.resolve(sessions, selected.borrow().as_ref());
-                Some(rows)
+                Some(visible_rows(rows, &inside, all).0)
             });
             compositor.push(Box::new(agent_dialog(picker)));
             CallbackOutcome::Redraw

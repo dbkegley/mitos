@@ -610,9 +610,14 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
     TypableCommand {
         name: "agent-select",
         aliases: &[],
-        doc: "Select a connected agent session or a loaded Codex thread.",
+        doc: "Select an agent session in the current working directory. Use --all to list sessions in every directory.",
         action: CommandAction::Committed(crate::application::agent::select_agent),
-        args: CommandArgs::new(&[], &[]),
+        args: CommandArgs::new(&[], &[]).flags(&[Flag {
+            name: "all",
+            alias: Some('a'),
+            doc: "list agent sessions in every directory",
+            ..Flag::DEFAULT
+        }]),
     },
     #[cfg(all(unix, feature = "agents"))]
     TypableCommand {

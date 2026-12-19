@@ -70,6 +70,9 @@ rustPlatform.buildRustPackage (self: {
 
   buildType = "release";
 
+  # Agent integration: the editor socket, `ms mcp` and the :agent-* commands.
+  buildFeatures = [ "term/agents" ];
+
   pname = "mitos";
   version = (lib.importTOML ./Cargo.toml).workspace.package.version;
   src = fs.toSource {
